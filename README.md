@@ -1,0 +1,202 @@
+# dsh-terraria — Terraria AgentBridge × DeepSeek Harness
+
+让 DSH 里的 AI 用小鲸鱼的方式活在泰拉瑞亚里：**只读**游戏状态、提交**玩家级短操作**、写**调查手记 / 鲸鱼日记**、用**工具台**读环境与背包。
+不是作弊面板：所有动作都走真实输入（按键/鼠标瞄准），模式升降只能由游戏内 `/agentbridge mode ...` 决定。
+
+> 本文件是本仓库唯一的文档（原 `docs/` 的多份计划、实验记录、设计稿已提纯到这里；原件归档在工作区 `归档/旧文档/`）。
+
+---
+
+## 1. 快速开始
+
+1. 装好 **tModLoader 1.4.5-dev**（Steam 登录运行），构建并启用 `AgentBridge145` 模组（见 §3）。**只支持 tModLoader 版**：Steam 最新版泰拉瑞亚走云存档，模组只能加载在 tModLoader 上，本仓库不面向 Steam 本体。
+2. 用 DSH 插件管理器安装本目录（DSH bundle），确保 `@deepseek-ai/dsh-mcp-client` 可用（见 §4）。
+3. 进游戏世界 → 调 `mcp__terraria__terraria_status` 确认 `connected=true`、`mode=PLAY`、`paused=false`。
+
+---
+
+## 2. 版本矩阵与前置条件
+
+| 组件 | 版本 / 要求 | 说明 |
+|---|---|---|
+| DeepSeek Harness | `^0.3.0-rc.5`（开发验证：0.3.0-rc.5） | `package.json` 的 `engines.dsh` 声明；`cordis.patch.yml` 用 `!!js` 表达式（官方 loader 支持） |
+| 随 DSH 的 Node | DSH 自带运行时（开发机 24.22.3），或系统 Node ≥ 22 | `cordis.patch.yml` 默认用 `DSH_NODE_EXECUTABLE`；子进程用 `ELECTRON_RUN_AS_NODE=1` |
+| tModLoader | **1.4.5-dev**（开发验证 `1.4.5.8+9999.0\|2026.10\|1.4.5\|dev`，2026-12-17 构建，Steam buildid 27477373） | 模组用了 1.4.5 API；1.4.4 装不了 |
+| 泰拉瑞亚本体（Steam 最新版） | **不支持 / 不需要** | Steam 最新版本体走云存档；所有模组都只能跑在 tModLoader 上。本仓库只针对 tModLoader 1.4.5-dev；tModLoader 存档在本地（默认 `%USERPROFILE%\Documents\My Games\Terraria\tModLoader`），与本体云存档互不相干 |
+| .NET | 编译：系统 **.NET SDK 9+**（验证 9.0.205）；打包/运行：tModLoader 自带 `dotnet`（10.0.0） | `scripts/tml.mjs` 自动分用：编译找 `dotnet --list-sdks` 非空的 SDK（可用 `TERRARIA_DOTNET_SDK` 指定），打包/启动用 `tModLoader/dotnet/dotnet.exe` |
+| Steam | 运行且已登录 | 否则 tModLoader 直接报 `Please ensure Steam is logged in and running.` |
+| 系统 | Windows 10/11 x64 | 脚本按 Windows 写；游戏本身跨平台 |
+
+### 需要的 DSH 对话权限与环境设定
+
+- **安装**：插件管理器 `install_bundle` 本地目录需要 **danger-full-access**（或按提示审批）。
+- **运行时权限**：在 Windows 上，DSH 的 `workspace-write` 沙箱会拦截 Node 子进程的命名管道 → `spawn EPERM`。**实测需要 `danger-full-access`，或使用 Native Bash 预设**；否则 MCP stdio 子进程起不来、`bridge.test.mjs` 用例 2 会挂住。
+- **游戏内权限**（属于模组，不是 DSH）：PLAY 模式只能执行白名单动作，`terraria_control` 只提供 `pause/resume/stop/clear`，**不能**切模式、传送、无敌、刷物品、`smite` 等。
+- **环境变量**（可选；在 DSH 进程环境里设置，或改 `cordis.patch.yml`）：
+  - `TERRARIA_AGENTBRIDGE_DIR` — AgentBridge 桥接目录绝对路径（自定义 `-tmlsavedirectory` 时必须设；默认自动探测 `%USERPROFILE%\Documents\My Games\Terraria\tModLoader\AgentBridge` 与 `%USERPROFILE%\My Games\...\AgentBridge`）。
+  - `DSH_TERRARIA_SERVER_MJS` — `server.mjs` 绝对路径（bundle 没装在 profile 的 `node_modules` 里时用）。
+  - `DSH_TERRARIA_NODE` — Node 可执行文件（默认 `DSH_NODE_EXECUTABLE`，再退 `node`）。
+
+### 建议配套的 DSH 插件（不是本 bundle 内嵌）
+
+| 插件 | 必需? | 用途 |
+|---|---|---|
+| `@deepseek-ai/dsh-mcp-client` | **必需** | 本 bundle 通过它在 `cordis.patch.yml` 里挂 `terraria` MCP server（stdio） |
+| `dsh-bash-native` | 建议 | Native Bash 预设：跑单测/构建脚本，绕过上面说的 spawn 限制 |
+| `dsh-windows-mcp` | 可选 | 桌面操作（OS 键鼠、窗口截图）；PLAY 模式本身不依赖它 |
+
+---
+
+## 3. 构建与安装模组（tModLoader 侧）
+
+模组源码在本仓库 `mod/AgentBridge145/`（不再放 `ModSources`，避免双份漂移）。`scripts/tml.mjs` 自动探测 Steam 库里的 tModLoader，**没有任何本机硬编码路径**：
+
+```bash
+# 1) 关闭 tModLoader 游戏（覆盖 .tmod 时游戏占用会失败）
+# 2) 编译 + 打包（.tmod 落在 <savedir>/Mods/）
+node scripts/tml.mjs build \
+  --tmodloader "<SteamLibrary>/steamapps/common/tModLoader" \
+  --savedir   "<你的 tModLoader 存档目录>"
+# 3) 可选：直接安装到某个 savedir（复制 .tmod 并确保 enabled.json 含 AgentBridge145）
+node scripts/tml.mjs build --savedir "<savedir>" --install "<目标 savedir>"
+# 4) 启动（Steam 必须已登录）
+node scripts/tml.mjs run --tmodloader "<...>/tModLoader" --savedir "<savedir>"
+```
+
+也可用环境变量 `TMODLOADER_PATH` / `TMODLOADER_SAVEDIR` 代替 `--tmodloader` / `--savedir`。
+
+脚本做的事：
+1. 用系统 **.NET SDK** 编译：`dotnet build -c Release -p:BuildMod=false -p:NuGetAudit=false -p:tModLoaderSteamPath=<tmod> -p:Net10Dir=<tmod>/dotnet/shared/Microsoft.NETCore.App/10.x/`（`DOTNET_CLI_HOME/APPDATA/NUGET_PACKAGES/TMP/TEMP` 指到 `<savedir>/_buildenv/`）。tModLoader 自带的 `dotnet` 只有运行时、没有 SDK，不能直接 `build`。
+2. 用 tModLoader 自带 `dotnet` 跑 `tModLoader.dll -server -build <modDir> -eac <bin/Release/AgentBridge145.dll> -tmlsavedirectory <savedir>` 打包 `.tmod`。
+3. 写 `enabled.json`；`--install` 时复制到目标 `Mods/`。
+
+游戏内：`Mods` 菜单里启用 **AgentBridge**（`AgentBridge145`），进世界后桥接目录会写 `hello.json` / `state.json`（默认在 `Documents/My Games/Terraria/tModLoader/AgentBridge/`，存档目录可由 `-tmlsavedirectory` 改）。
+
+---
+
+## 4. 安装 DSH bundle
+
+- 用 DSH 插件管理器安装本目录（`plugin_manager install_bundle`），它会把本包放入 profile 的 `node_modules` 并激活 `cordis.patch.yml`。
+- `cordis.patch.yml` 会 `insert` 一行 `@deepseek-ai/dsh-mcp-client`（`serverName: terraria`，stdio，`failOnStartupError: true`）。server 路径由表达式在运行时解析：`DSH_TERRARIA_SERVER_MJS` → `$DSH_PROFILE_DIR/node_modules/{dsh-terraria,@bluefish/dsh-terraria}/server.mjs` → `$DSH_HOME/profiles/$DSH_PROFILE/node_modules/...`。
+- 若手工把目录放进 profile，请确保 DSH 重启后加载到 patch；`serverName` 冲突时改 `cordis.patch.yml` 里的 `serverName`（工具前缀会随之变成 `mcp__<serverName>__*`）。
+- 验证：`terraria_status` 返回 `connected=false` 表示模组没写状态 / 桥接目录不对；`paused=true` 或 `mode=LEARNING` 时不执行动作；若是超时暂停，先 `terraria_control {action:"resume"}`。
+
+---
+
+## 5. 提供的工具（7 个）
+
+| 工具 | 作用 |
+|---|---|
+| `terraria_status` | 只读：角色/世界/暂停与学习状态、队列、最近任务与回执；附 `env`（Terraria/tModLoader/模组/协议版本）、`notebook` 计数、`diary` 提醒 |
+| `terraria_control` | `pause` / `resume` / `stop` / `clear`；**不能**切 PLAY/LEARNING/DEV |
+| `terraria_do` | 提交 1–24 条 PLAY 白名单动作，阻塞等待任务结果（默认 15s、最多 50s）；附 `diaryReminder`（只提醒不拦动作）；超时即释放租约，模组 TTL 到期自动暂停并停止任务 |
+| `terraria_task` | 只读查询任务与回执，不续租 |
+| `terraria_notebook` | 调查手记（存桥接目录 `notebook.json`，模组不读写）：`list`/`get`/`add`/`update`；三态 `guess`/`confirmed`/`refuted` + 证据（回执编号/观测，不存截图）+ `history` + claim 去重；写入要求 `connected=true` |
+| `terraria_diary` | 鲸鱼日记（`diary.jsonl`，每游戏日一条）：`write`/`list`/`get`；`events` 1–5 条 + `feeling` + `keep`；同日再写被拒；可 `day` 补写过去某天（`late:true`）；天黑未写只在返回里提醒，不拦动作，补写后提醒消失 |
+| `terraria_toolbench` | 只读工具台：`run` + `section` = `overview` / `info` / `location` / `time` / `inventory` / `tools` / `storage` / `kills` / `map` / `env`；数据来自 `state.json` + 模组写的 `toolbench.json`，带 `tick/ageMs` 新鲜度 |
+
+**动作白名单**：`wait, walk, jump, climb, goto, mine, attack, select, heal, pickup, place, craft, say`。
+`climb{ms}` 只按“上”键攀爬附近绳梯，不跳不离开绳。不支持传送/无敌/生成物品等开发者动作。
+
+**回执语义**：`done` 只表示脚本走完；是否挖到/走到/爬到/拾取到，要读每条回执的 `status`、`reason` 与 `evidence.checks`。`jump`/`climb` 的按键在同 tick 生效，需接 `wait` 或读新状态确认位移。
+
+---
+
+## 6. 实现结构
+
+```
+dsh-terraria/
+├─ package.json            DSH bundle 清单（dsh.bundle.patch → cordis.patch.yml）
+├─ cordis.patch.yml        MCP 行（!!js 便携解析 server 与 node）
+├─ server.mjs              stdio MCP server（7 工具；stdout 仅协议；错误作 isError 返回）
+├─ bridge-client.mjs       闸门校验、会话/序号、任务提交轮询、共享租约心跳、只读与控制
+├─ notebook.mjs            手记/日记纯逻辑（读写、三态迁移、证据核对、claim 去重、游戏时钟）
+├─ toolbench.mjs           state.json + toolbench.json → 10 个 section 视图
+├─ locale/{en,zh}.json     插件页文案（meta.detail → README.md）
+├─ icon.svg
+├─ scripts/tml.mjs         模组构建/打包/运行辅助（无硬编码路径）
+├─ mod/AgentBridge145/     1.4.5 模组源码（AgentBridge.cs, Toolbench.cs, Pathing.cs, build.txt v0.2, …）
+├─ test/                   fake-mod.mjs + notebook/toolbench/bridge 三份直跑测试
+└─ .gitignore
+```
+
+- **模组侧**：文件桥（`hello.json`、`state.json`、`cmd.json`、`heartbeat.json`、`ack.json`、`seq.txt`、`audit.log`、`toolbench.json`）维护 `TaskState`、逐操作 `receipts`、暂停原因与审计；校验心跳会话与递增计数，TTL 过期后暂停并停止当前与排队动作。控制操作（pause/resume/stop）也走 `cmd.json` 的 ops，回执落在 `state.json` 的 `receipts`，**没有**单独的 control 文件。
+- **模组侧新增** `Toolbench.cs`（partial `Bridge` + `BridgeGlobalNPC`）：持久化 `dayNum` / 击杀 / 死亡；`ModPlayer.OnHitNPCWithItem/OnHitNPCWithProj` 记 3 秒 DPS 窗口；`GlobalNPC.OnKill` 记击杀（过滤友好/城镇/雕像/TargetDummy）；每 30 tick 宝箱快照（10 格内）；每 tick 8×16 格地图粗扫（`Main.Map[x,y].Light > 0.01`）；每 90 tick 写 `toolbench.json`（`schema:1`）。
+- **控制器侧**：工具返回后不再后台续租，避免 DSH 退出后仍被驱动。
+- **数据归属**：手记 `notebook.json`、日记 `diary.jsonl`、`toolbench.json` 都只落在桥接目录；模组只写 `toolbench.json`，不读手记/日记。`storage` 只列已见（10 格内）或已开的宝箱，不做透视。
+
+### 设计约束（踩坑 → 落点）
+
+这些都是过去调试踩出的硬约束，已落在代码里；加新 op/改协议时不要破：
+
+- **权限闸门在模组侧，不止在控制器**：`server.mjs` 只有 13 个 PLAY 白名单动作；模组 `Allowed()` 再按审计/暂停/模式复核：PLAY 拒 DEV op 与合成输入类 op（`hold`/`use`/`dig`/`hover`），`find`/`scan`/`nav` 的 `range` 限到 40；LEARNING 只记录真实输入，不执行 `cmd.json`。
+- **审计哈希链**：`audit.log` 每条含 `prev`/`hash`（SHA256，`prev` 指向上一条 `hash`）；启动 `LoadAuditTail` 验链（首行不比对 `prev`）；运行中以文件字节长度 `_auditLen` 检出追加篡改 → `audit-tampered` 暂停；坏链/写失败各自暂停。
+- **会话、序号、租约**：只接受与 `hello.json` 当前 session 一致的 `cmd.json`；`seq.txt` 持久化 `_lastSeq` 去重；`heartbeat.json` 的 `controller`/`counter`/`ttl_ms` 递增心跳，TTL 到期且仍有任务/队列 → `lease-expired` 暂停；控制器 `freshMs=4000` 判活，拿没刷新的 `state.json` 下结论是错的。
+- **不透视**：`Toolbench.cs` 只快照 10 格内已见/已开的宝箱（每 30 tick）；地图只用已探索区域（`Main.Map[x,y].Light > 0.01`）粗扫（每 tick 8×16 格）。
+- **真实规则交互**：`StationNear` 手扫 ±6 格判定工作站，不依赖 `PostUpdateEverything` 里未刷新的 `Player.adjTile`；`CanCraft` 同时校验配方与站点；PLAY 的移动走 `controlLeft/Right` 真实输入（`WalkX` 的 `!_dev` 分支），只有 `_dev` 才直写速度。
+- **稳健落盘**：`Wr()` 统一走 `name.tmp` → `File.Move(tmp, name, overwrite:true)`（天然原子替换），遇读者占用等失败时退回 `File.Copy` 覆盖；`hello.json`/`state.json`/`toolbench.json` 都走这条路径；统一 `UTF8Encoding(false)` 写文件（无 BOM，避免中文乱码）。控制器读取半写 `state.json` 不会崩（`getStatus` 返回 `world=null`），见 §9 实测。
+- **自检与拒绝**：模组写桥接文件失败会在游戏内红字报警（30 秒节流）；`hello.json` 带 `dir`（模组实际写入目录），控制器 `terraria_status` 用 `realpath` 比对 `bridgeDir` 与 `hello.dir`，旧路径/旧 junction 不一致时给 `dirWarning`（`dirMatch=false`）；DEV `save` op 拒绝 `IsCloudSave` 世界（`rejected`，提示改用游戏内「保存并退出」），避免 `WorldFile.SaveWorld` 把 `.wld` 搬进 `Backups/*-cloud.zip`。
+- **手记/日记归控制器、工具台归模组**：模组不读不写 `notebook.json`/`diary.jsonl`；未知/未实现读数返回 null/空，不编造。
+
+---
+
+## 7. AgentBridge 文件协议（桥接目录）
+
+| 文件 | 写入方 | 内容 |
+|---|---|---|
+| `hello.json` | 模组 | `session_id`、`tick`、`mode`、`inWorld`、`paused`、`pauseReason`、`real`（时间戳）、`dir`（模组实际写入的桥接目录，供控制器自检）；判断模组存活/最新会话 |
+| `state.json` | 模组 | 玩家/世界/库存/手持/`env`/`world{id,dayNum,dayLength,nightLength,difficulty}`/`held{kinds}`/任务与回执/暂停/（旧）`tiles` |
+| `cmd.json` | 控制器 | `{seq, session_id, task_id, title, ops:[...]}`；seq 必须递增（模组以 `seq.txt` 去重；只接受现 session；多实例用旧 `state.json` 会话会被丢弃）。pause/resume/stop 也走这里（`terraria_control` 写入 ops，`clear` 映射为 `stop`），回执在 `state.json.receipts` |
+| `heartbeat.json` | 控制器 | 租约心跳（`controller`/`counter`/`ttl_ms`，500–60000ms）；TTL 过期且仍有任务/排队 → 模组暂停并停动作 |
+| `ack.json` | 控制器 | `{ack: seq}`；模组裁剪 `seq <= ack` 的回执（`PollAck`） |
+| `seq.txt` | 模组 | 最后接受序号（重启续用，防重复执行） |
+| `audit.log` | 模组 | JSONL 哈希链审计（`t/real/mode/session/op/args/result/prev/hash`，SHA256；启动验链；追加篡改以文件字节长度检出） |
+| `learn.jsonl` | 模组 | LEARNING 模式采样（真实玩家输入；`SetControls` 前采样，每 20 帧 flush） |
+| `toolbench.json` | 模组 | 工具台快照（`schema:1`、`tick`、`env`、time/location/info/inventory/tools/storage/kills/map…） |
+| `notebook.json` / `diary.jsonl` | 控制器 | 手记 / 日记（模组不碰） |
+
+- **会话与回执**：任务终态 `done` / `failed` / `stopped`（被 stop/pause/租约过期/冒烟中止）；回执 `{seq, op, status, reason, tick, task_id, evidence}`，`status` ∈ success/rejected/failed/timeout/partial；**rejected 不计失败**。恢复（resume）在暂停闸门之前处理；receipts 保留 50 条。
+- **暂停**：自动暂停触发：死亡、连续失败 3 次、审计损坏/写失败、回执积压 > 200、配置；`smoke` 冒烟。
+- **模式**：`/agentbridge mode player|learning|dev`（PLAY / LEARNING 只记录真实输入不执行 cmd 动作 / DEV）；1.4.5-dev 无公开 `ModLoader.Reload()`，重载需游戏 UI 点击；重启回到 PLAY。
+
+---
+
+## 8. 安装/运行已知问题（简述）
+
+- **Steam 必须登录运行**，否则 tModLoader 直接退出。
+- **替换 `.tmod` 前先关游戏**（否则 `Device or resource busy`）；实验请在隔离的 `-tmlsavedirectory`，别拿真实生存档首次测试破坏性动作。
+- **云存档/平台说明**：Steam 最新版本体走云存档，**本项目所有模组都建立在 tModLoader 版本上**（不是 Steam 本体）。tModLoader 存档默认在本地目录，不依赖 Steam 云存档。保险起见仍用游戏内「保存并退出」；不要在游戏运行中杀进程（玩家/背包不回滚落盘）。若世界带云存档标记（`Main.ActiveWorldFileData.IsCloudSave`），DEV `save` op 现在会拒绝（`rejected`），不再调用 `WorldFile.SaveWorld`。
+- **桥接目录指错/断链**：`terraria_status` 会返回 `bridgeDir` / `helloDir` / `dirMatch` / `dirWarning`；`dirWarning` 非空说明控制器与模组写入的不是同一真实目录（多半是旧 junction 或 `TERRARIA_AGENTBRIDGE_DIR` 指错）；模组写失败也会在游戏内红字报警。
+- **并发读半写文件**：模组写文件先写 `.tmp` 再 `File.Move` 覆盖（失败退 `File.Copy`）；Windows 下读取方若占着目标文件，rename 可能 `EPERM` → 退回 Copy（短暂非原子窗口）。控制器侧容忍度已验证：截断的 `state.json` 不抛错（`world=null`），截断的 `hello.json` 会报桥接不可用（见 §9 `partial-read-probe`）。
+- **DSH 权限**：Windows `workspace-write` 沙箱会 `spawn EPERM` → 用 `danger-full-access` 或 Native Bash。
+- **找不到工具/连不上**：看 `@deepseek-ai/dsh-mcp-client` 是否启用、`serverName` 是否冲突、`TERRARIA_AGENTBRIDGE_DIR` 是否指对、`hello.json`/`state.json` 是否在刷新。
+- 更多游戏/模组开发踩坑不随本仓库上传（用户习惯归档在工作区 `归档/开发前提与踩坑记录.md`）。
+
+---
+
+## 9. 验证记录与已知限制
+
+控制器单测（2026-12-26，danger-full-access / Native Bash 直跑）：
+- `node test/notebook.test.mjs` 5/5
+- `node test/toolbench.test.mjs` 4/4
+- `node test/bridge.test.mjs` 4/4（含 MCP stdio 子进程）— 在 `workspace-write` 沙箱下会 `spawn EPERM`（用例 2 挂住），需要宽权限。
+`FakeMod` 是文件协议模拟器，**不等于游戏引擎**。
+
+**2026-12-27 P3 复核**：`node --test test/notebook.test.mjs` 再次 **5/5 通过**；`toolbench.test.mjs` 4/4。`bridge.test.mjs` 本次在 Windows 终端重跑未稳定复现旧记录：一次 3/4（FakeMod 临时 `state.json` rename `EPERM`）、一次 2/4（同名竞态）、单文件直跑 3/4（任务生命周期断言未取到结果）；与本次未改动的手记/日记纯逻辑无关，留待桥接专项单独排查，不伪记全绿。实机验收仍待游戏启动。
+
+模组 0.4（2026-12-26 11:22）：编译 0 错误（62 警告，均为资源冲突/CA1416），`.tmod` 65,018 B（`devtest/Mods/` 与 `tml/Mods/`）；新增云存档拒绝、`hello.dir` 自检、`Wr()`/`state.json`/`toolbench.json` 原子写（回应猫猫第四轮二审：state.json 半写并发读）。**模组 0.4 尚未在游戏内加载验证**（2026-12-26 09:49 启动 devtest 因 Steam 未运行失败）。`partial-read-probe`：截断 `state.json` → `getStatus` 不抛错（`connected=true, world=null`）；截断 `hello.json` → `BRIDGE_NOT_RUNNING`；Windows 上对已被 Node 打开的文件做 rename → `EPERM`（故保留 Copy 兜底）。
+
+桥接目录自检（2026-12-26 10:55）：同路径 → `dirMatch=true`；`My Games/Terraria/AgentBridge` junction（实际指向 `devtest/AgentBridge`）→ `dirMatch=true`；旧断链目录 `蓝色大肥鱼之家‘’\tml\AgentBridge` → `dirMatch=false` 并给出 `dirWarning`。
+
+**待实机验收清单**：`env` / `world.dayNum` / `held.kinds` / `toolbench.json` 实际写出；白天写日记、入夜不写只提醒且动作照常、补写后提醒消失、过黎明 `dayNum`+1；手记 add/update；工具台 10 个 section 各取一遍；各动作在真实世界的效果与后置检查强度（尤其 place/craft/mine 的成功/超时判定）；`hello.json/state.json` 实际路径与格式。不要在真实生存档首次测试破坏性动作：先备份，用测试角色/空手测。
+
+**已从教训补进模组的**（0.4，待实机验证）：DEV `save` op 云存档保护；桥接目录写入失败游戏内报警 + `hello.dir` 控制器自检；状态/工具台文件原子写。
+
+**移除**：DSH 插件管理器移除本 bundle + tModLoader 禁用 AgentBridge145。移除不改游戏存档；正在执行的动作会因心跳停止在 TTL 到期后自行停止。
+
+## 10. 仓库与许可
+
+- 仓库：<https://github.com/survive202001-lab/dsh-terraria>
+- 许可：MIT（见 `LICENSE`）。
+- **当前为开发预览**：上面的待实机验收项尚未完成；欢迎先用测试角色和隔离存档试用，不要直接在真实生存档上首次测试破坏性动作。
+- 发布记录：当前首个公开版本为 v0.2.0；问题与改进建议请提 Issue。

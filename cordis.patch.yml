@@ -1,0 +1,22 @@
+# Terraria AgentBridge -> DSH MCP bridge (portable: no machine-specific paths).
+#
+# Optional overrides (DSH process environment, or edit the expressions below):
+#   DSH_TERRARIA_SERVER_MJS      absolute path of server.mjs
+#   TERRARIA_AGENTBRIDGE_DIR     AgentBridge folder for a custom tModLoader -tmlsavedirectory
+#   DSH_TERRARIA_NODE            Node executable (defaults to DSH's bundled runtime)
+#
+# The server is located in the installed bundle under the DSH profile.
+# Requires: DSH >= 0.3.0-rc.5, @deepseek-ai/dsh-mcp-client, tModLoader 1.4.5-dev, .NET 10 (bundled with tModLoader).
+- insert:
+    - id: terraria-agentbridge-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: terraria
+        transport: stdio
+        command: !!js "process.env.DSH_TERRARIA_NODE || process.env.DSH_NODE_EXECUTABLE || 'node'"
+        args:
+          - !!js "(()=>{const p=process.getBuiltinModule('node:path'),f=process.getBuiltinModule('node:fs');const c=[];if(process.env.DSH_TERRARIA_SERVER_MJS)c.push(process.env.DSH_TERRARIA_SERVER_MJS);const bases=[process.env.DSH_PROFILE_DIR];if(process.env.DSH_HOME)bases.push(p.join(process.env.DSH_HOME,'profiles',process.env.DSH_PROFILE||'desktop'));for(const b of bases){if(!b)continue;for(const n of ['dsh-terraria','@bluefish/dsh-terraria'])c.push(p.join(b,'node_modules',n,'server.mjs'));}for(const x of c){try{if(f.existsSync(x))return x;}catch{}}throw new Error('dsh-terraria cannot locate server.mjs. Install the bundle or set DSH_TERRARIA_SERVER_MJS. Tried '+c.join(' | '));})()"
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+          TERRARIA_AGENTBRIDGE_DIR: !!js "process.env.TERRARIA_AGENTBRIDGE_DIR || ''"
+        failOnStartupError: true

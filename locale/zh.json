@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "泰拉瑞亚 · AgentBridge",
+    "description": "通过 MCP 控制装了 AgentBridge 模组的泰拉瑞亚：查看状态、执行短小的玩家级动作计划、查询任务回执，断连时自动暂停。",
+    "detail": "README.md"
+  }
+}

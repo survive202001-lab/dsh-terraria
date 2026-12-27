@@ -1,0 +1,20 @@
+Keybinds: {
+	PauseAI.DisplayName: Pause A I
+	ToggleDevMode.DisplayName: Toggle Dev Mode
+}
+
+Configs: {
+	BridgeConfig: {
+		DisplayName: Bridge Config
+
+		DevMode: {
+			Label: Dev Mode
+			Tooltip: ""
+		}
+
+		PauseAI: {
+			Label: Pause A I
+			Tooltip: ""
+		}
+	}
+}
