@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Terraria · AgentBridge",
+    "description": "Drive a modded Terraria world over MCP: read state, run short player-level action plans, inspect receipts, and pause automatically when the controller disconnects.",
+    "detail": "README.md"
+  }
+}

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!--
+      Portable build: pass the tModLoader install directory on the command line
+        dotnet build -c Release -p:BuildMod=false -p:NuGetAudit=false -p:tModLoaderSteamPath="<path>/tModLoader"
+      or set the environment variable TMODLOADER_PATH.
+      Normally use `node scripts/tml.mjs build`, which fills these in and also packs the .tmod.
+    -->
+    <tModLoaderSteamPath Condition="'$(tModLoaderSteamPath)' == ''">$(TMODLOADER_PATH)</tModLoaderSteamPath>
+    <tMLLibraryPath>$(tModLoaderSteamPath)\Libraries</tMLLibraryPath>
+    <AssemblyName>AgentBridge145</AssemblyName>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <NoStdLib>true</NoStdLib>
+    <BuildMod>false</BuildMod>
+    <Net10Dir Condition="'$(Net10Dir)' == ''">$(tModLoaderSteamPath)\dotnet\shared\Microsoft.NETCore.App\10.0.0\</Net10Dir>
+  </PropertyGroup>
+  <Target Name="CheckTModLoaderPath" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(tModLoaderSteamPath)' == ''" Text="tModLoader path is not set. Pass -p:tModLoaderSteamPath=&lt;dir&gt; or set TMODLOADER_PATH (or run node scripts/tml.mjs build)." />
+  </Target>
+  <ItemGroup>
+    <Reference Include="$(Net10Dir)*.dll" Private="false" />
+    <Reference Include="$(tModLoaderSteamPath)\tModLoader.dll" Private="false" />
+    <Reference Include="$(tMLLibraryPath)\**\*.dll" Private="false" Exclude="$(tMLLibraryPath)\Native\**\*;$(tMLLibraryPath)\tModCodeAssist\**\*" />
+  </ItemGroup>
+</Project>

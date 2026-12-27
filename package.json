@@ -1,0 +1,46 @@
+{
+  "name": "dsh-terraria",
+  "version": "0.2.0",
+  "description": "DSH MCP bundle for the Terraria AgentBridge mod: read game state, run short player-level action plans, keep a notebook/diary/toolbench, and pause safely when control is lost.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/survive202001-lab/dsh-terraria.git"
+  },
+  "homepage": "https://github.com/survive202001-lab/dsh-terraria#readme",
+  "bugs": {
+    "url": "https://github.com/survive202001-lab/dsh-terraria/issues"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.5"
+  },
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bridge-client.mjs",
+    "server.mjs",
+    "notebook.mjs",
+    "toolbench.mjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "mod",
+    "scripts",
+    "test"
+  ],
+  "scripts": {
+    "test": "node test/notebook.test.mjs && node test/toolbench.test.mjs && node test/bridge.test.mjs",
+    "build:mod": "node scripts/tml.mjs build",
+    "run:tmodloader": "node scripts/tml.mjs run"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+*.log
+mod/**/bin/
+mod/**/obj/
+mod/**/*.tmod
+test/evidence/
+.DS_Store
+Thumbs.db
