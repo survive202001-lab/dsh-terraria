@@ -204,6 +204,8 @@ dsh-terraria/
 
 **2027-01-02 最小改进（Skill 采纳 Skydive 思路，用户要求先改进、暂不测试）**：模组 0.7 加事件环（最多 80 条，`eventSeq/events`）、`RiskName`/`Precheck` 风险分级与执行前二次校验、回执 `risk/elapsedMs/elapsedTicks`、任务 `wallMs`；控制器 `bridge-client.mjs` 加 `preflightOps`、`eventsAfter`、`doTask({dryRun})`、`getStatus(includeInventory, sinceEventSeq)`、`getTask` 的 `eventSeq/events`；`server.mjs` 升至 `0.2.2`（schema 加 `sinceEventSeq`/`dryRun`，文案同步）；`package.json` 升至 `0.2.2`。`node scripts/tml.mjs build` 编译 **0 错误 / 62 警告**，打包 **68,309 B**，SHA-256 `78ed9cd25d5861d85918b0b853c196b7faaa094c12dee2988abb11312414d7b2`，已同步到 `01-泰拉瑞亚\tml\Mods` 与 `devtest\Mods`（三者哈希一致）；`node --check server.mjs bridge-client.mjs` 通过。**按用户“先不测试”未跑单测与实机**。
 
+**2027-01-02 最小改进单测补齐（本地单测全绿，实机待做）**：`test/bridge.test.mjs` 补 4 个用例（`preflightOps` 结构预检/快照警告；`eventsAfter` 增量与截断；MCP `dryRun` 不写 `cmd.json`/`heartbeat.json`、不占序号，真任务回传 `events/eventsTruncated/wallMs`，`sinceEventSeq` 游标与环形截断；模组源码断言 `RiskName`/`Precheck`/事件环/耗时字段）；`test/fake-mod.mjs` 加事件环与 `_emit`。逐文件直跑结果：**notebook 5/5、toolbench 10/10、bridge 11/11（共 26/26）**，日志见 `test/*-run.log`（已忽略）。**实机验收仍未做**（Steam 未运行，模组 0.7 已装 `devtest\Mods`）。
+
 **2027-01-02 设计复审整改（按 dafeiyu-coding v4.4；未跑测试/未实机）**：`OnWorldLoad`/`SetMode` 不再清 `_paused/_pauseReason`；模组拒绝控制器的 `resume` op（仅游戏内 F9 或 `/bridge resume` 人工确认可恢复）；`server.mjs` 的 `terraria_control` 说明同步；`bridge.test.mjs` 新增源码回归断言；`build.txt` 升至 **0.6**；README 补 TEdit 地图禁入 PLAY、安全暂停持久、回档 dayNum 局限；归档顶部加“旧设计→现口径”对照表。构建 0 错误 / 62 警告；打包 65,651 B（SHA256 `26ddea37a1316fc238a6cd07352aedb1decbe12ce315f0a923fef0882caba6bc`），已复制进 `devtest\Mods`；**未实机验证**。
 
 **已知限制**：PLAY 白名单没有下键/绳降动作（`climb` 只上爬，合成输入原语 `hold` 在 PLAY 被拒）；需要时新增玩家级动作而不是放开 `hold`。手记/日记不随世界回档。控制器侧已记录 `wallMs`/`elapsedMs`/`elapsedTicks`，但还没有 v4.4 要求的强制操作预算/时间盒，当前以 `terraria_do` 15s/50s 超时 + 连续失败 3 次暂停 + TTL 租约作临时护栏，属后续项。
@@ -215,4 +217,4 @@ dsh-terraria/
 - 仓库：<https://github.com/survive202001-lab/dsh-terraria>
 - 许可：MIT（见 `LICENSE`）。
 - **当前为开发预览**：上面的待实机验收项尚未完成；欢迎先用测试角色和隔离存档试用，不要直接在真实生存档上首次测试破坏性动作。
-- 发布记录：首个公开版本 v0.2.0；本地 tag **v0.2.1**（2027-01-02，含 P4–P6 与暂停整改）；本地 tag **v0.2.2**（2027-01-02，含事件环/回执耗时/风险分级执行前二次校验/控制器 dry-run 预检，未跑单测与实机；本检出无远端、未推送）；问题与改进建议请提 Issue。
+- 发布记录：首个公开版本 v0.2.0；tag **v0.2.1**（2027-01-02，含 P5/P6 与暂停整改）；tag **v0.2.2**（2027-01-02，含事件环/回执耗时/风险分级执行前二次校验/控制器 dry-run 预检，已推送 GitHub 预发布）；问题与改进建议请提 Issue。

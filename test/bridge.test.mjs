@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
-import { BridgeClient, BridgeError, validateOps } from '../bridge-client.mjs';
+import { BridgeClient, BridgeError, validateOps, preflightOps, eventsAfter } from '../bridge-client.mjs';
 import { FakeMod } from './fake-mod.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -335,4 +335,145 @@ test('mod WriteState emits one structured held object and keeps the legacy label
   assert.match(body, /\\"heldName\\":/);
   assert.match(body, /\\"env\\":/);
   assert.match(body, /\\"dayNum\\":/);
+});
+
+test('preflightOps blocks structural errors and downgrades stale inventory to warnings', () => {
+  const state = {
+    paused: false, mode: 'play', world: { tiles: [4200, 1200] },
+    p: { dead: false, inv: [['CopperPickaxe', 1], ['Torch', 12]] },
+  };
+  const ok = preflightOps([{ op: 'wait', ms: 20 }, { op: 'select', item: 'copperpickaxe' }, { op: 'mine', x: 4199, y: 1199 }], state);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.errors.length, 0);
+  assert.equal(ok.warnings.length, 0);
+  assert.deepEqual(ok.checked.tiles, [4200, 1200]);
+  assert.equal(ok.checked.inventoryKnown, true);
+
+  const oob = preflightOps([{ op: 'wait', ms: 20 }, { op: 'mine', x: 4200, y: 5 }, { op: 'place', item: 'Torch', x: 10, y: 1200 }], state);
+  assert.equal(oob.ok, false);
+  assert.deepEqual(oob.errors.map((e) => [e.index, e.op, e.code]), [[1, 'mine', 'OUT_OF_WORLD'], [2, 'place', 'OUT_OF_WORLD']]);
+
+  const blocked = preflightOps([{ op: 'wait', ms: 20 }], { ...state, paused: true, pauseReason: 'dead', mode: 'learning', p: { dead: true, inv: [] } });
+  assert.equal(blocked.ok, false);
+  assert.deepEqual(blocked.errors.map((e) => e.code), ['GAME_PAUSED', 'MODE_LEARNING', 'PLAYER_DEAD']);
+  assert.match(blocked.errors[0].message, /dead/);
+
+  const stale = preflightOps([{ op: 'select', item: 'NebulaBlaze' }, { op: 'place', item: 'Torch', x: 5, y: 5 }], state);
+  assert.equal(stale.ok, true, 'missing inventory item is only a warning');
+  assert.deepEqual(stale.warnings.map((w) => [w.index, w.code]), [[0, 'ITEM_NOT_IN_SNAPSHOT']]);
+
+  const unknownState = preflightOps([{ op: 'mine', x: 999999, y: 5 }], {});
+  assert.equal(unknownState.ok, true, 'no world snapshot means no bounds check');
+  assert.equal(unknownState.checked.tiles, null);
+});
+
+test('eventsAfter returns only newer events and flags ring-buffer truncation', () => {
+  const all = [{ seq: 10 }, { seq: 11 }, { seq: 12 }];
+  assert.deepEqual(eventsAfter(all, 11), { events: [{ seq: 12 }], truncated: false });
+  assert.deepEqual(eventsAfter(all, 10).events.map((e) => e.seq), [11, 12]);
+  assert.equal(eventsAfter(all, 10).truncated, false);
+  assert.equal(eventsAfter(all, 5).truncated, true, 'seq 6..9 were pushed out of the ring');
+  assert.deepEqual(eventsAfter(all, null), { events: all, truncated: false });
+  assert.deepEqual(eventsAfter(null, 3), { events: [], truncated: false });
+});
+
+test('dryRun preflights without touching the bridge; do results carry events and wallMs', { timeout: 25000 }, async () => {
+  const fake = new FakeMod({ opDelayMs: 40, tickMs: 15 }).start();
+  const mcp = new McpChild(fake.dir);
+  try {
+    await sleep(80);
+    await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'node-test', version: '1' } });
+    mcp.sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+    const before = jsonOf(await mcp.call('terraria_status', {}));
+    assert.equal(before.eventSeq, 0);
+    assert.deepEqual(before.events, []);
+    assert.equal(before.eventsTruncated, false);
+
+    // dryRun: 只预检，不写 cmd.json / heartbeat.json，不占用序号
+    const dry = jsonOf(await mcp.call('terraria_do', { dryRun: true, ops: [{ op: 'wait', ms: 20 }, { op: 'select', item: 'CopperPickaxe' }] }));
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.ok, true);
+    assert.equal(dry.wouldSend, true);
+    assert.equal(dry.preflight.errors.length, 0);
+    assert.equal(dry.game.paused, false);
+    assert.equal(dry.game.player.hp, 100);
+    assert.equal(fs.existsSync(path.join(fake.dir, 'cmd.json')), false, 'dryRun must not write cmd.json');
+    assert.equal(fs.existsSync(path.join(fake.dir, 'heartbeat.json')), false, 'dryRun must not start a lease');
+    assert.equal(fake.lastSeq, 0);
+
+    const bad = jsonOf(await mcp.call('terraria_do', { dryRun: true, ops: [{ op: 'mine', x: 4200, y: 5 }] }));
+    assert.equal(bad.ok, false);
+    assert.equal(bad.wouldSend, false);
+    assert.equal(bad.preflight.errors[0].code, 'OUT_OF_WORLD');
+    assert.equal(fs.existsSync(path.join(fake.dir, 'cmd.json')), false);
+
+    // 真任务：返回带本次任务期间的事件与耗时
+    const task = jsonOf(await mcp.call('terraria_do', { title: '事件与耗时', ops: [{ op: 'wait', ms: 30 }, { op: 'select', item: 'Torch' }], timeoutMs: 4000 }));
+    assert.equal(task.ok, true);
+    assert.equal(task.task.state, 'done');
+    assert.ok(Array.isArray(task.events), 'events carried on do result');
+    assert.ok(task.events.length >= 2, 'receipt events should be carried back');
+    assert.ok(task.events.every((e) => e.seq > before.eventSeq));
+    assert.equal(task.eventsTruncated, false);
+    assert.ok(Number.isFinite(task.wallMs) && task.wallMs >= 0);
+
+    // 游标增量：只返回比游标新的事件
+    const after = jsonOf(await mcp.call('terraria_status', {}));
+    const cursor = after.eventSeq;
+    assert.ok(cursor > 0);
+    const delta = jsonOf(await mcp.call('terraria_status', { sinceEventSeq: cursor - 1 }));
+    assert.deepEqual(delta.events.map((e) => e.seq), [cursor]);
+    assert.equal(delta.eventsTruncated, false);
+    const none = jsonOf(await mcp.call('terraria_status', { sinceEventSeq: cursor }));
+    assert.deepEqual(none.events, []);
+    assert.equal(none.eventsTruncated, false);
+
+    // 环形缓冲挤掉旧事件时给 truncated 标记
+    for (let i = 0; i < 90; i++) fake._emit('tick', {});
+    fake.writeState();
+    const gap = jsonOf(await mcp.call('terraria_status', { sinceEventSeq: cursor }));
+    assert.equal(gap.eventsTruncated, true);
+    assert.ok(gap.events.length <= 80);
+    assert.ok(gap.events.every((e) => e.seq > cursor));
+  } finally {
+    await mcp.close();
+    fake.cleanup();
+  }
+});
+
+test('mod risk tiers, step precheck and event ring are wired in source', () => {
+  const root = path.resolve(HERE, '..', 'mod', 'AgentBridge145');
+  const cs = fs.readFileSync(path.join(root, 'AgentBridge.cs'), 'utf8');
+  const tb = fs.readFileSync(path.join(root, 'Toolbench.cs'), 'utf8');
+  const riskStart = cs.indexOf('static string RiskName(string op)');
+  assert.ok(riskStart >= 0, 'RiskName source found');
+  const riskBody = cs.slice(riskStart, cs.indexOf('\n\t}', riskStart));
+  const ops = ['wait','observe','say','select','walk','jump','climb','goto','pickup','heal','info','iteminfo','recipes','probe',
+    'mine','place','placewall','attack','craft','use','hold','equip','drop','find','scan','nav','buff','bridge',
+    'tp','god','smite','scoop','spawn','invasion','lootnear','chestitems','save','exit','hover','digdown','dig','buffself',
+    'pause','stop','clear','resume'];
+  for (const op of ops) assert.ok(riskBody.includes(`"${op}"`), `RiskName must classify ${op}`);
+
+  const stepStart = cs.indexOf('void Step()');
+  assert.ok(stepStart >= 0, 'Step source found');
+  const step = cs.slice(stepStart, cs.indexOf('\n\tvoid Receipt2(', stepStart));
+  const precheckAt = step.indexOf('if (!Precheck(_cur, out string pw))');
+  assert.ok(precheckAt >= 0, 'Step must run the second deterministic check after dequeue');
+  assert.ok(precheckAt < step.indexOf('_opStartTick = _t'), 'precheck runs before timing/execution');
+  assert.ok(step.includes('Emit("op"'), 'precheck rejection emits an event');
+  assert.ok(cs.includes('Emit("paused"') && cs.includes('Emit("resumed"') && cs.includes('Emit("mode"'));
+  assert.ok(cs.includes('Emit("damaged"'));
+  assert.ok(tb.includes('b.Emit("killed"'));
+  assert.ok(tb.includes('Emit("day"') && tb.includes('Emit("dusk"') && tb.includes('Emit("died"'));
+  assert.ok(tb.includes('Emit("weather"') && tb.includes('Emit("event"'));
+
+  const wsStart = cs.indexOf('void WriteState()');
+  const ws = cs.slice(wsStart, cs.indexOf('\n\t}', wsStart));
+  assert.match(ws, /eventSeq/);
+  assert.match(ws, /events/);
+  assert.match(ws, /elapsedMs/);
+  assert.match(ws, /elapsedTicks/);
+  assert.match(ws, /risk/);
+  assert.match(ws, /wallMs/);
 });
