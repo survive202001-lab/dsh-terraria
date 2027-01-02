@@ -7,6 +7,8 @@ import { BridgeError, validateOps, preflightOps, eventsAfter } from './protocol.
 
 const TERMINAL = new Set(['done', 'failed', 'stopped']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 同步小憩：只用于「文件正在被改写」时的重读退避。
+const syncSleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export class BridgeClient {
   constructor(options = {}) {
@@ -39,19 +41,25 @@ export class BridgeClient {
 
   _readJson(name, required = false) {
     const file = this._path(name);
-    let txt;
-    try { txt = fs.readFileSync(file, 'utf8'); }
-    catch (e) {
-      if (e.code === 'ENOENT') {
-        if (required) throw new BridgeError('BRIDGE_NOT_RUNNING', `找不到 ${name}：请先启动 tModLoader 并进入单人世界，且启用 AgentBridge 模组`);
+    for (let attempt = 0; ; attempt++) {
+      let txt;
+      try { txt = fs.readFileSync(file, 'utf8'); }
+      catch (e) {
+        if (e.code === 'ENOENT') {
+          if (required) throw new BridgeError('BRIDGE_NOT_RUNNING', `找不到 ${name}：请先启动 tModLoader 并进入单人世界，且启用 AgentBridge 模组`);
+          return null;
+        }
+        if (attempt < 2) { syncSleep(5); continue; }
+        throw new BridgeError('READ_FAILED', `读取 ${name} 失败: ${e.message}`);
+      }
+      try { return JSON.parse(txt.replace(/^\uFEFF/, '')); }
+      catch (e) {
+        // 写端可能正在原地重写同一文件（Windows 上 tmp+rename 会触发查毒扫描且偶发 EPERM），
+        // 读到半截 JSON 时稍等再读，不要把一次瞬态撕裂当成「文件坏了」。
+        if (attempt < 2) { syncSleep(8); continue; }
+        if (required) throw new BridgeError('BAD_STATE', `${name} 暂时不是有效 JSON，请稍后重试: ${e.message}`);
         return null;
       }
-      throw new BridgeError('READ_FAILED', `读取 ${name} 失败: ${e.message}`);
-    }
-    try { return JSON.parse(txt.replace(/^\uFEFF/, '')); }
-    catch (e) {
-      if (required) throw new BridgeError('BAD_STATE', `${name} 暂时不是有效 JSON，请稍后重试: ${e.message}`);
-      return null;
     }
   }
 
@@ -230,9 +238,15 @@ export class BridgeClient {
           if (this._lease?.session !== hello.session) this._freshSession();
           const seq = this._nextSeq();
           this._atomicWrite('cmd.json', { seq, session_id: hello.session, task_id: taskId, title: 'DSH control: ' + action, ops: [{ op: wireOp }] });
-          await sleep(120);
-          const st = this._readJson('state.json') || {};
-          const receipt = (st.receipts || []).find((r) => r.seq === seq) || null;
+          // 轮询等待回执（最多 900ms），不要只 sleep 一次就断定没收到：机器/游戏 tick 慢时 120ms 可能还没轮到。
+          let st = {};
+          let receipt = null;
+          const ackEnd = this.now() + 900;
+          while (!receipt && this.now() < ackEnd) {
+            await sleep(50);
+            st = this._readJson('state.json') || {};
+            receipt = (st.receipts || []).find((r) => r.seq === seq) || null;
+          }
           if (receipt) {
             // state.json is flushed on the next 30-tick cadence; wait briefly for the pause flag to catch up.
             let settled = st;
@@ -245,7 +259,7 @@ export class BridgeClient {
             return { action, seq, receipt, game: { paused: settled.paused, pauseReason: settled.pauseReason, mode: settled.mode, runningOp: settled.status } };
           }
         }
-        return { action, accepted: 'unknown', note: '已写入指令但游戏尚未在 360ms 内回执；请用 terraria_status 确认。若刚暂停，心跳释放后游戏会自动进入安全暂停。' };
+        return { action, accepted: 'unknown', note: '已写入指令但游戏尚未在约 2.7s 内回执；请用 terraria_status 确认。若刚暂停，心跳释放后游戏会自动进入安全暂停。' };
       } finally { this._stopLease(); this._maybeRelease(); }
     });
   }
@@ -304,19 +318,41 @@ export class BridgeClient {
       try {
         this._atomicWrite('cmd.json', { seq, session_id: hello.session, task_id: taskId, title: title.trim(), ops: cleanOps });
       } catch (e) { this._active.delete(taskId); this._stopLease(); throw e; }
-      const deadline = this.now() + timeoutMs;
+      // 模组里的 ms 按 tick 换算（ms/15）；游戏实际 tick 速率可能远低于 60/s（实测约 15/s），
+      // 所以墙钟等待预算按实测 tick 速率放大（最多 4 倍），否则动作没跑完客户端就撤租约、模组安全暂停。
+      // 但本进程自己的卡顿（Windows 查毒扫描/磁盘抖动）也会拉长采样窗口，那不是游戏 tick 慢，
+      // 所以相邻两次轮询间隔过大时丢掉这一段样本，避免把卡顿误算成 tick 慢而放大预算。
+      let wallBudget = timeoutMs;
+      let tickSample = null;
+      let lastPollAt = null;
       let timedOut = false;
       for (;;) {
         await sleep(120);
         let st;
         try { st = this.getTask(taskId); } catch (e) { this._stopLease(); this._active.delete(taskId); throw e; }
+        const now = this.now();
         if (st.task && TERMINAL.has(st.task.state)) {
           this._active.delete(taskId); this._stopLease();
           const ev = eventsAfter(st.events, sinceEventSeq);
-          return { ok: st.task.state === 'done', timedOut: false, submitted: { seq, taskId, ops: cleanOps.length }, ...st, events: ev.events, eventsTruncated: ev.truncated, wallMs: Math.max(0, this.now() - wallStart) };
+          // 客户端还在续租却在超时前被模组以 lease-expired 停掉：本机卡顿导致心跳断档，
+          // 对调用方来说和超时一样是「任务没跑完、租约已丢」，按 timedOut 返回更符合事实。
+          const leaseLost = st.task.state === 'stopped' && st.task.reason === 'lease-expired';
+          return { ok: st.task.state === 'done', timedOut: leaseLost, submitted: { seq, taskId, ops: cleanOps.length }, ...st, events: ev.events, eventsTruncated: ev.truncated, wallMs: Math.max(0, now - wallStart) };
         }
-        if (this.now() >= deadline) { timedOut = true; break; }
-        if (this.now() % 1000 < 130) {
+        const tick = Number.isInteger(st.game?.tick) ? st.game.tick : null;
+        const stalled = lastPollAt !== null && now - lastPollAt > 300;
+        lastPollAt = now;
+        if (tick !== null) {
+          if (tickSample === null) tickSample = { tick, at: now };
+          else if (stalled) tickSample = { tick, at: now };
+          else if (now - tickSample.at >= 400) {
+            const tps = (tick - tickSample.tick) * 1000 / (now - tickSample.at);
+            if (tps > 0) wallBudget = Math.min(timeoutMs * 4, Math.round(timeoutMs * Math.max(1, 60 / tps)));
+            tickSample = { tick, at: now };
+          }
+        }
+        if (now >= wallStart + wallBudget) { timedOut = true; break; }
+        if (now % 1000 < 130) {
           try { this._freshSession(); } catch (e) { this._stopLease(); this._active.delete(taskId); throw e; }
         }
       }

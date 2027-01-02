@@ -192,8 +192,15 @@ test('参数校验与读取器', () => {
   assert.equal(bad.error, 'BAD_SECTION');
   const badAround = view('map', { around: { x: 'a', y: 1 } });
   assert.equal(badAround.map.around.error, 'BAD_AROUND');
-  const noDir = createToolbenchReader({}).read({});
-  assert.equal(noDir.error, 'NO_BRIDGE_DIR');
+  // 不受开发者 shell 里残留的 TERRARIA_AGENTBRIDGE_DIR 影响
+  const savedDir = process.env.TERRARIA_AGENTBRIDGE_DIR;
+  delete process.env.TERRARIA_AGENTBRIDGE_DIR;
+  try {
+    const noDir = createToolbenchReader({}).read({});
+    assert.equal(noDir.error, 'NO_BRIDGE_DIR');
+  } finally {
+    if (savedDir !== undefined) process.env.TERRARIA_AGENTBRIDGE_DIR = savedDir;
+  }
 });
 
 test('新鲜度：ageMs/tickGap 边界、schema 与缺 real 的提示', () => {

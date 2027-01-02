@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
-import { BridgeClient, BridgeError, validateOps, preflightOps, eventsAfter } from '../bridge-client.mjs';
+import { BridgeClient, BridgeError, validateOps, preflightOps, eventsAfter, listActionTrees, expandActionTree } from '../bridge-client.mjs';
 import { FakeMod } from './fake-mod.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -49,8 +49,8 @@ class McpChild {
 const jsonOf = (result) => JSON.parse(result.content[0].text);
 
 test('validateOps is a strict whitelist and caps plan size', () => {
-  assert.deepEqual(validateOps([{ op: 'wait', ms: 15 }, { op: 'walk', x: 12 }, { op: 'climb', ms: 800 }, { op: 'pickup', range: 4, ms: 100 }]), [
-    { op: 'wait', ms: 15 }, { op: 'walk', x: 12 }, { op: 'climb', ms: 800 }, { op: 'pickup', range: 4, ms: 100 },
+  assert.deepEqual(validateOps([{ op: 'wait', ms: 15 }, { op: 'walk', x: 12 }, { op: 'climb', ms: 800 }, { op: 'pickup', range: 4, ms: 100 }, { op: 'cursor', x: 3, y: 4 }, { op: 'click', x: 3, y: 4, button: 'right' }]), [
+    { op: 'wait', ms: 15 }, { op: 'walk', x: 12 }, { op: 'climb', ms: 800 }, { op: 'pickup', range: 4, ms: 100 }, { op: 'cursor', x: 3, y: 4 }, { op: 'click', x: 3, y: 4, button: 'right' },
   ]);
   const bad = [
     [{ op: 'tp', x: 1, y: 2 }], [{ op: 'god', n: 1 }], [{ op: 'spawn' }], [{ op: 'observe' }], [{ op: 'exit' }],
@@ -58,6 +58,7 @@ test('validateOps is a strict whitelist and caps plan size', () => {
     [{ op: 'walk' }], [{ op: 'walk', x: 1, ms: 1 }], [{ op: 'wait', ms: 15.5 }], [{ op: 'select', item: '' }],
     [{ op: 'mine', x: 1, y: 2, n: 3 }], [{ op: 'say', item: 'a\nb' }], [{ op: 'wait', ms: 15, extra: true }], [null],
     [{ op: 'climb', ms: 0 }], [{ op: 'climb', ms: 5001 }], [{ op: 'climb', ms: 100, item: 'up' }],
+    [{ op: 'click', x: 1, y: 2, button: 'middle' }], [{ op: 'click', x: 1, y: 2 }], [{ op: 'cursor', x: -1, y: 2 }],
   ];
   for (const ops of bad) assert.throws(() => validateOps(ops), (e) => e instanceof BridgeError && ['BAD_OP', 'BAD_OPS'].includes(e.code), JSON.stringify(ops).slice(0, 80));
 });
@@ -75,7 +76,7 @@ test('MCP stdio protocol, status, whitelist, task lifecycle and pause/resume', {
     assert.deepEqual(await mcp.request('ping', {}), {});
 
     const list = await mcp.request('tools/list', {});
-    assert.deepEqual(list.tools.map((t) => t.name), ['terraria_status', 'terraria_control', 'terraria_do', 'terraria_task', 'terraria_notebook', 'terraria_diary', 'terraria_toolbench', 'terraria_lookup', 'terraria_diagnose']);
+    assert.deepEqual(list.tools.map((t) => t.name), ['terraria_status', 'terraria_control', 'terraria_do', 'terraria_task', 'terraria_actiontree', 'terraria_notebook', 'terraria_diary', 'terraria_toolbench', 'terraria_learn', 'terraria_lookup', 'terraria_diagnose']);
     for (const t of list.tools) { assert.ok(t.description.length > 20); assert.equal(t.inputSchema.type, 'object'); }
     assert.ok(!list.tools.find((t) => t.name === 'terraria_do').description.includes('?见下'));
 
@@ -343,6 +344,38 @@ test('mod keybinds: mode cycle uses a registered keybind (not hardcoded Keys.V) 
   assert.ok(cs.includes('KeyCycle.JustPressed'));
   assert.ok(!cs.includes('Main.keyState.IsKeyDown(Keys.V)'));
   assert.ok(cs.includes('KeyLabel(AgentBridgeMod.KeyCycle') || cs.includes('KeyLabel('));
+  // F9 被用户用作物品栏快捷键：默认不绑定 PauseAI，避免与游戏键位冲突
+  assert.ok(cs.includes('KeybindLoader.RegisterKeybind(this, "PauseAI", Keys.None)'));
+  assert.ok(!cs.includes('Keys.F9'));
+});
+
+test('mod mouse cursor ops: cursor moves the in-game mouse, click right uses the tile under the mouse', () => {
+  const cs = fs.readFileSync(path.resolve(HERE, '..', 'mod', 'AgentBridge145', 'AgentBridge.cs'), 'utf8');
+  assert.ok(cs.includes('case "cursor":'));
+  assert.ok(cs.includes('case "click":'));
+  assert.ok(cs.includes('Main.mouseX = (int)('));
+  assert.ok(cs.includes('controlUseTile = true'));
+  assert.ok(cs.includes('Main.mouseRight = true'));
+  assert.ok(cs.includes('_cursorUntil'));
+  assert.ok(cs.includes('_clickUntil'));
+  assert.ok(cs.includes('npc.catchItem <= 0'), 'critters should be attackable targets');
+});
+
+test('action trees expand into validated ops, reject bad params and support custom/nested trees', () => {
+  const trees = listActionTrees();
+  assert.ok(trees.some((t) => t.name === 'walk-to' && t.source === 'builtin'));
+  assert.ok(trees.some((t) => t.name === 'use-tile' && t.source === 'builtin'));
+  assert.deepEqual(expandActionTree('walk-to', { x: 12 }), [{ op: 'walk', x: 12, ms: 5000 }]);
+  assert.deepEqual(expandActionTree('use-tile', { x: 3, y: 4 }), [{ op: 'click', x: 3, y: 4, button: 'right', ms: 90 }]);
+  assert.deepEqual(expandActionTree('move-cursor', { x: 5, y: 6 }), [{ op: 'cursor', x: 5, y: 6, ms: 600 }]);
+  assert.throws(() => expandActionTree('not-a-tree', {}), (e) => e instanceof BridgeError && e.code === 'UNKNOWN_TREE');
+  assert.throws(() => expandActionTree('use-tile', { x: 1, y: 2, button: 'middle' }), (e) => e instanceof BridgeError && e.code === 'BAD_TREE_PARAM');
+  assert.throws(() => expandActionTree('walk-to', { x: 1.5 }), (e) => e instanceof BridgeError && e.code === 'BAD_TREE_PARAM');
+  // 自定义树（项目根 actiontrees.json）：嵌套引用内置树 + $参数替换
+  const ops = expandActionTree('walk-and-use', { x: 12, y: 34 });
+  assert.equal(ops[0].op, 'walk');
+  assert.equal(ops[0].x, 12);
+  assert.ok(ops.some((o) => o.op === 'click' && o.x === 12 && o.y === 34 && o.button === 'right'));
 });
 
 test('mod diagnostics: Diag() writes diag.jsonl and is wired at startup/pause/fail/packet/exception', () => {
@@ -471,7 +504,7 @@ test('mod risk tiers, step precheck and event ring are wired in source', () => {
   const riskStart = cs.indexOf('static string RiskName(string op)');
   assert.ok(riskStart >= 0, 'RiskName source found');
   const riskBody = cs.slice(riskStart, cs.indexOf('\n\t}', riskStart));
-  const ops = ['wait','observe','say','select','walk','jump','climb','goto','pickup','heal','info','iteminfo','recipes','probe',
+  const ops = ['wait','observe','say','select','walk','jump','climb','cursor','click','goto','pickup','heal','info','iteminfo','recipes','probe',
     'mine','place','placewall','attack','craft','use','hold','equip','drop','find','scan','nav','buff','bridge',
     'tp','god','smite','scoop','spawn','invasion','lootnear','chestitems','save','exit','hover','digdown','dig','buffself',
     'pause','stop','clear','resume'];

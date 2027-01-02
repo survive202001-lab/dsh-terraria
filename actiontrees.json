@@ -1,0 +1,28 @@
+{
+  "_comment": "自定义动作树。steps 里的 \"$参数名\" 会在展开时替换；steps 可嵌套引用别的树（不支持成环）。名字不能和内置树重名。",
+  "trees": {
+    "heal-and-pickup": {
+      "desc": "先按快捷治疗键回血，再靠近拾取附近掉落物",
+      "params": {
+        "count": { "type": "int", "default": 60 },
+        "range": { "type": "int", "default": 12 }
+      },
+      "steps": [
+        { "op": "heal", "count": "$count" },
+        { "op": "pickup", "range": "$range", "ms": 1500 }
+      ]
+    },
+    "walk-and-use": {
+      "desc": "走到 x 后把虚拟鼠标移到 (x,y) 并右键点击方块（例：走到门前关门）",
+      "params": {
+        "x": { "type": "int", "required": true },
+        "y": { "type": "int", "required": true },
+        "button": { "type": "enum", "values": ["left", "right"], "default": "right" }
+      },
+      "steps": [
+        { "tree": "walk-to", "params": { "x": "$x" } },
+        { "tree": "use-tile", "params": { "x": "$x", "y": "$y", "button": "$button" } }
+      ]
+    }
+  }
+}

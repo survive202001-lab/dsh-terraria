@@ -33,7 +33,8 @@ public class AgentBridgeMod : Mod
 
 	public override void Load()
 	{
-		KeyPause = KeybindLoader.RegisterKeybind(this, "PauseAI", Keys.F9);
+		// 默认不绑定：F9 等常用键会和玩家自己的快捷键冲突；玩家可在「设置 → 键位 → AgentBridge145」里自行绑定。
+		KeyPause = KeybindLoader.RegisterKeybind(this, "PauseAI", Keys.None);
 		KeyMode = KeybindLoader.RegisterKeybind(this, "ToggleDevMode", Keys.F8);
 		KeyCycle = KeybindLoader.RegisterKeybind(this, "CycleMode", Keys.V);
 		try {
@@ -249,17 +250,19 @@ public partial class Bridge : ModSystem
 			_lastHp = p.statLife;
 		} catch { }
 		try { ToolbenchTick(p); } catch { }
-		if (_t % 30 == 0) WriteHello(true);
+		if (_t % 10 == 0) WriteHello(true);
 		if (p.dead && !_paused) Pause("dead");
 		if (_dev && p.breath < p.breathMax) p.breath = p.breathMax;
 		if (_god) { p.statLife = p.statLifeMax2; p.statMana = p.statManaMax2; }
 		if (_hover) { p.velocity = Vector2.Zero; p.fallStart = (int)(p.position.Y / 16f); }
 		try {
-			if (_t % 5 == 0) { PollHeartbeat(); Poll(); }
+			// 心跳每个 tick 都读（便宜且能防止卡顿 > ttl 时 CheckLease 误暂停）；命令文件仍每 5 tick 读一次。
+			PollHeartbeat();
+			if (_t % 5 == 0) Poll();
 			CheckLease();
 			Step();
-			if (_t % 30 == 0) WriteState();
-			if (_t % 90 == 0) WriteToolbench();
+			if (_t % 10 == 0) WriteState();
+			if (_t % 30 == 0) WriteToolbench();
 		}
 		catch (Exception e) {
 			Log("ERR " + e.GetType().Name + ": " + e.Message);
@@ -314,6 +317,16 @@ public partial class Bridge : ModSystem
 		}
 		if (_t < _walkUntil && _walkDir != 0) { if (_walkDir < 0) p.controlLeft = true; else p.controlRight = true; }
 		if (_t < _climbUntil) p.controlUp = true;
+		// 游戏内虚拟鼠标光标：把 Main.mouseX/Y 指向指定方块的屏幕位置（与游戏自身鼠标常量一致）。
+		if (_t < _cursorUntil) {
+			Main.mouseX = (int)(_cursorX * 16 + 8 - Main.screenPosition.X);
+			Main.mouseY = (int)(_cursorY * 16 + 8 - Main.screenPosition.Y);
+		}
+		// 虚拟点击：右键=使用方块（开关门/开箱等，controlUseTile），左键=使用手持物（controlUseItem）。
+		if (_t < _clickUntil) {
+			if (_clickRight) { p.controlUseTile = true; Main.mouseRight = true; }
+			else { p.controlUseItem = true; Main.mouseLeft = true; }
+		}
 		if (_t < _holdUntil) {
 			foreach (var k in _holdKeys) {
 				var key = (k ?? "").Trim();
@@ -330,6 +343,10 @@ public partial class Bridge : ModSystem
 	static bool _suppressCfg;
 	int _uiConfirm;
 	int _jumpUntil;
+	int _cursorUntil;
+	int _cursorX, _cursorY;
+	int _clickUntil;
+	bool _clickRight;
 	int _holdUntil;
 	string[] _holdKeys = new string[0];
 	bool _ready;
@@ -374,7 +391,7 @@ public partial class Bridge : ModSystem
 		_failStreak = 0;
 		_leaseActive = false; _leaseRequired = false; _leaseId = ""; _leaseUntilMs = 0;
 		try { WriteHello(true); } catch { }
-		// fail-closed: 安全暂停不被世界加载顺手清除；只有游戏内人工确认（F9 / /bridge resume / 配置取消暂停）才能解除。
+		// fail-closed: 安全暂停不被世界加载顺手清除；只有游戏内人工确认（/bridge resume / 配置取消暂停）才能解除。
 		try {
 			string f = P("seq.txt");
 			if (File.Exists(f) && int.TryParse(File.ReadAllText(f), out int sq)) _lastSeq = sq;
@@ -495,7 +512,7 @@ public partial class Bridge : ModSystem
 				PruneTasks();
 			}
 			foreach (var c in list) {
-				if (c.op == "resume") { Receipt2(c, "rejected", "resume requires in-game human confirmation (F9 or /bridge resume)"); Audit("reject-resume", "{\"seq\":" + seq + ",\"task_id\":" + J(c.taskId) + "}", "rejected"); Log("rejected resume (human-confirm-only)"); continue; }
+				if (c.op == "resume") { Receipt2(c, "rejected", "resume requires in-game human confirmation (/bridge resume or config panel)"); Audit("reject-resume", "{\"seq\":" + seq + ",\"task_id\":" + J(c.taskId) + "}", "rejected"); Log("rejected resume (human-confirm-only)"); continue; }
 				if (c.op == "pause") { Pause("manual"); Receipt2(c, "success", "paused"); Audit("pause", "{\"reason\":\"manual\"}", "ok"); continue; }
 				if (c.op == "stop") { StopAll("stop-requested"); Receipt2(c, "success", "stopped"); Audit("stop", "{\"seq\":" + seq + "}", "ok"); continue; }
 				string why;
@@ -538,6 +555,7 @@ public partial class Bridge : ModSystem
 		if (e.TryGetProperty("n", out var n) && n.ValueKind == JsonValueKind.Number) c.n = n.GetInt32();
 		if (e.TryGetProperty("dx", out var dx) && dx.ValueKind == JsonValueKind.Number) c.dx = dx.GetInt32();
 		if (e.TryGetProperty("dy", out var dy) && dy.ValueKind == JsonValueKind.Number) c.dy = dy.GetInt32();
+		if (e.TryGetProperty("button", out var bt) && bt.ValueKind == JsonValueKind.String) c.item = bt.GetString() ?? "";
 		if (e.TryGetProperty("item", out var it)) c.item = it.GetString() ?? "";
 	else if (e.TryGetProperty("name", out var nm) && nm.ValueKind == JsonValueKind.String) c.item = nm.GetString() ?? "";
 	else if (e.TryGetProperty("keys", out var ks) && ks.ValueKind == JsonValueKind.Array) {
@@ -642,6 +660,23 @@ public partial class Bridge : ModSystem
 			case "walk": DoWalk(_cur); break;
 			case "jump": _jumpUntil = _t + Math.Max(15, _cur.ms / 15); Finish("jump " + _cur.ms); break;
 			case "climb": _climbUntil = _t + Math.Max(1, _cur.ms / 15); Finish("climb " + _cur.ms); break;
+			case "cursor": {
+				_cursorX = _cur.x; _cursorY = _cur.y;
+				_cursorUntil = _t + Math.Max(1, (_cur.ms > 0 ? _cur.ms : 600) / 15);
+				Finish("cursor " + _cur.x + "," + _cur.y);
+				break;
+			}
+			case "click": {
+				string btn = (_cur.item ?? "right").Trim().ToLower();
+				if (btn != "left" && btn != "right") { Finish("bad button '" + _cur.item + "'"); break; }
+				_cursorX = _cur.x; _cursorY = _cur.y;
+				int hold = _cur.ms > 0 ? _cur.ms : 90;
+				_cursorUntil = _t + Math.Max(1, hold / 15);
+				_clickUntil = _cursorUntil;
+				_clickRight = btn == "right";
+				Finish("click " + btn + " " + _cur.x + "," + _cur.y);
+				break;
+			}
 			case "hold": {
 				var kk = (_cur.item ?? "").Split(new[]{','}, StringSplitOptions.RemoveEmptyEntries);
 				var okKeys = new List<string>();
@@ -862,10 +897,10 @@ public partial class Bridge : ModSystem
 	{
 		switch (op) {
 			case "wait": case "observe": case "say": case "select": case "walk": case "jump": case "climb":
-			case "goto": case "pickup": case "heal": case "info": case "iteminfo": case "recipes": case "probe":
+			case "goto": case "pickup": case "heal": case "info": case "iteminfo": case "recipes": case "probe": case "cursor":
 				return "low";
 			case "mine": case "place": case "placewall": case "attack": case "craft": case "use": case "hold":
-			case "equip": case "drop": case "find": case "scan": case "nav": case "buff": case "bridge":
+			case "equip": case "drop": case "find": case "scan": case "nav": case "buff": case "bridge": case "click":
 				return "medium";
 			case "tp": case "god": case "smite": case "scoop": case "spawn": case "invasion": case "lootnear":
 			case "chestitems": case "save": case "exit": case "hover": case "digdown": case "dig": case "buffself":
@@ -888,7 +923,7 @@ public partial class Bridge : ModSystem
 		if (!Allowed(c, out why)) return false;
 		if (risk == "high" && !_dev) { why = "risk-high requires dev"; return false; }
 		bool coordOp = c.op == "mine" || c.op == "place" || c.op == "placewall" || c.op == "tp"
-			|| c.op == "dig" || c.op == "scoop" || c.op == "bridge";
+			|| c.op == "dig" || c.op == "scoop" || c.op == "bridge" || c.op == "cursor" || c.op == "click";
 		if (coordOp && !WorldGen.InWorld(c.x, c.y, 2)) { why = "risk-" + risk + ": coordinates outside world"; return false; }
 		return true;
 	}
@@ -925,6 +960,7 @@ public partial class Bridge : ModSystem
 	{
 		_god = false; _hover = false;
 		_jumpUntil = 0; _holdUntil = 0; _holdKeys = new string[0];
+		_cursorUntil = 0; _clickUntil = 0; _clickRight = false;
 		_walkUntil = 0; _walkDir = 0; _climbUntil = 0; _path = null; _pi = 0; _stuckT = 0;
 	}
 
@@ -1202,7 +1238,8 @@ public partial class Bridge : ModSystem
 		foreach (var npc in Main.npc) {
 			if (!npc.active || npc.life <= 0) continue;
 			if (npc.friendly || npc.townNPC || npc.dontTakeDamage) continue;
-			if (npc.damage <= 0 && !npc.boss) continue;
+			// 小动物（critter，catchItem>0）也是合法目标：玩家用武器可以打它；普通友军/城镇 NPC 仍然跳过。
+			if (npc.damage <= 0 && !npc.boss && npc.catchItem <= 0) continue;
 			if (!_dev) { int nx = (int)(npc.Center.X / 16f), ny = (int)(npc.Center.Y / 16f); if (!WorldGen.InWorld(nx, ny, 2) || Main.Map[nx, ny].Light <= 0.01f) continue; }
 			float d = Vector2.Distance(npc.Center, p.Center);
 			if (d < best) { best = d; target = npc; }

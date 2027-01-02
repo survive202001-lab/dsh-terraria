@@ -33,16 +33,28 @@ export class FakeMod {
     this.time = options.time ?? 1000;
     this.heldTool = options.heldTool ?? { name: 'CopperPickaxe', dmg: 5, useTime: 15, pick: 35, axe: 0, hammer: 0 };
     fs.mkdirSync(this.dir, { recursive: true });
-    this.writeHello();
+    // hello 只提供会话/世界/新鲜度，按真实模组节奏低频刷新即可（真实模组每 10 tick 一次）；state/toolbench 每个 tick 都刷。
+    if (this.tickNo % 5 === 0) this.writeHello();
     this.writeState();
     this.writeToolbench();
   }
 
   _p(name) { return path.join(this.dir, name); }
   _writeJson(name, obj) {
-    const tmp = this._p(name + '.' + process.pid + '.tmp');
-    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
-    fs.renameSync(tmp, this._p(name));
+    const file = this._p(name);
+    const text = JSON.stringify(obj);
+    let lastErr;
+    // Windows: tmp+rename 每写一次都会触发新文件查毒扫描（实测 ~50ms/次）并偶发 EPERM，
+    // 把 tick 拖到 100ms 级、远超测试里 500ms 的租约。这里改成原地写（~5ms/次），
+    // 读端（client._readJson）对瞬间的半截 JSON 会稍等重读。
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { fs.writeFileSync(file, text, 'utf8'); return; }
+      catch (e) {
+        lastErr = e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+    }
+    throw lastErr;
   }
   writeHello() {
     this._writeJson('hello.json', { session: this.session, mode: this.mode, inWorld: this.inWorld, paused: this.paused, pauseReason: this.pauseReason, tick: this.tickNo, dir: this.dir, real: new Date().toISOString() });

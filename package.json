@@ -1,6 +1,6 @@
 {
   "name": "dsh-terraria",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DSH MCP bundle for the Terraria AgentBridge mod: read game state, run short player-level action plans, keep a notebook/diary/toolbench, and pause safely when control is lost.",
   "type": "module",
   "license": "MIT",
@@ -26,6 +26,7 @@
     "notebook.mjs",
     "toolbench.mjs",
     "modules",
+    "actiontrees.json",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -35,7 +36,7 @@
     "test"
   ],
   "scripts": {
-    "test": "node test/notebook.test.mjs && node test/toolbench.test.mjs && node test/gamedata.test.mjs && node test/diagnostics.test.mjs && node test/bridge.test.mjs",
+    "test": "node test/notebook.test.mjs && node test/toolbench.test.mjs && node test/gamedata.test.mjs && node test/diagnostics.test.mjs && node test/learning.test.mjs && node test/bridge.test.mjs",
     "build:mod": "node scripts/tml.mjs build",
     "run:tmodloader": "node scripts/tml.mjs run"
   },

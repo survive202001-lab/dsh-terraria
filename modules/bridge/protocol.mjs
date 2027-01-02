@@ -15,6 +15,8 @@ export const OP_SPECS = {
   jump:    { ms: [15, 1000, true] },
   climb:   { ms: [15, 5000, true] },
   goto:    { x: [0, 1000000], ms: [15, 15000, true] },
+  cursor:  { x: [0, 1000000], y: [0, 1000000], ms: [15, 10000, true] },
+  click:   { x: [0, 1000000], y: [0, 1000000], button: ['str', 4, 8], ms: [15, 5000, true] },
   mine:    { x: [0, 1000000], y: [0, 1000000] },
   attack:  { ms: [50, 5000, true], range: [1, 40, true], count: [1, 40, true] },
   select:  { item: ['str', 1, 80] },
@@ -25,7 +27,7 @@ export const OP_SPECS = {
   say:     { item: ['str', 1, 200] },
 };
 
-export const ACTIONS = ['wait', 'walk', 'jump', 'climb', 'goto', 'mine', 'attack', 'select', 'heal', 'pickup', 'place', 'craft', 'say'];
+export const ACTIONS = ['wait', 'walk', 'jump', 'climb', 'goto', 'cursor', 'click', 'mine', 'attack', 'select', 'heal', 'pickup', 'place', 'craft', 'say'];
 
 export function validateOps(ops) {
   if (!Array.isArray(ops) || ops.length < 1) throw new BridgeError('BAD_OPS', 'ops 必须是 1–24 条动作的数组');
@@ -60,6 +62,9 @@ export function validateOps(ops) {
         }
         out[key] = val;
       }
+    }
+    if (op === 'click' && out.button !== 'left' && out.button !== 'right') {
+      throw new BridgeError('BAD_OP', `ops[${index}] (click) button 只能是 left 或 right`);
     }
     return out;
   });

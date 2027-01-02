@@ -37,9 +37,9 @@ export function defaultBridgeDir() {
 /** 暂停原因 / 动作失败原因 / 错误码 的说明表。 */
 export const EXPLAIN = {
   pause: {
-    manual: { what: '游戏被手动暂停（控制端 pause 或游戏内按了暂停键）', hint: '确认安全后在游戏内按 F9（或你改过的暂停键）或输入 /bridge resume 人工恢复；控制器发的 resume 会被模组拒绝。', fix: '无 bug 时：人工恢复即可。' },
+    manual: { what: '游戏被手动暂停（控制端 pause 或游戏内暂停键/配置面板）', hint: '确认安全后在游戏内输入 /bridge resume（或在「设置 → 键位 → AgentBridge145」里自行绑定的暂停键，默认不绑定）人工恢复；控制器发的 resume 会被模组拒绝。', fix: '无 bug 时：人工恢复即可。' },
     dead: { what: '角色死亡，模组自动暂停', hint: '等复活后人工恢复；先读 state.p 与最近事件看死因。', fix: '若频繁死亡，看 events 里的 damaged / p.hp；考虑先回血或撤离。' },
-    'lease-expired': { what: '控制端心跳过期（超过 ttl_ms），模组进入安全暂停', hint: '控制端心跳过期：确认控制器进程还在。重新提交任务会带新的租约，但暂停仍需人工恢复（游戏内按暂停键或 /bridge resume）。', fix: '若经常发生：检查心跳间隔/ttl 配置，或控制器超时预算是否太短。' },
+    'lease-expired': { what: '控制端心跳过期（超过 ttl_ms），模组进入安全暂停', hint: '控制端心跳过期：确认控制器进程还在。重新提交任务会带新的租约，但暂停仍需人工恢复（游戏内 /bridge resume 或自行绑定的暂停键）。', fix: '若经常发生：检查心跳间隔/ttl 配置，或控制器超时预算是否太短（客户端已按实测 tick 速率把墙钟预算最多放大 4 倍）。' },
     'fail-streak-3': { what: '连续 3 次动作失败，模组自动暂停', hint: '查看最近回执的 reason（如 no pickaxe / out of reach）再决定下一步。', fix: '按失败原因修正角色位置/手持物后人工恢复。' },
     'audit-tampered': { what: 'audit.log 长度被外部改动，模组暂停', hint: '这是防篡改保护；不要手改 audit.log。', fix: '若需要继续：归档/删除 audit.log 并重启世界（会丢审计连续性）。' },
     'audit-broken': { what: 'audit.log 哈希链校验失败，模组暂停', hint: '审计链被破坏或文件损坏。', fix: '不要手改 audit.log；归档后重启世界。' },
@@ -82,7 +82,7 @@ export const EXPLAIN = {
     BRIDGE_NOT_RUNNING: '找不到 hello.json/state.json：tModLoader 没启动、没进单人世界、或 AgentBridge 模组没启用/目录不对。先确认游戏已进入单人世界，再查 TERRARIA_AGENTBRIDGE_DIR 指向。',
     NO_BRIDGE_DIR: '没有配置 AgentBridge 通讯目录：设置 TERRARIA_AGENTBRIDGE_DIR 或让控制器自动探测用户目录。',
     GAME_NOT_ACTIVE: 'hello.json 显示模组不在运行中的单人世界里（主菜单/退出中/多人模式不支持）。',
-    GAME_PAUSED: '模组处于安全暂停；需要人工在游戏内按 F9（或改过的键）或输入 /bridge resume 恢复。控制器自动 resume 会被拒绝。',
+    GAME_PAUSED: '模组处于安全暂停；需要人工在游戏内输入 /bridge resume（或在游戏键位设置里自行绑定的暂停键，默认不绑定）恢复。控制器自动 resume 会被拒绝。',
     MODE_LEARNING: '当前是 LEARNING 被动模式，不接受动作；切回 play 模式（游戏内按键或配置）。',
     PLAYER_DEAD: '玩家已死亡；等复活。',
     PRECHECK_FAILED: '发送前本地预检未通过：看 details.preflight.errors（世界边界、暂停、背包快照警告等）。',

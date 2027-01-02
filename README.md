@@ -88,28 +88,33 @@ node scripts/tml.mjs run --tmodloader "<...>/tModLoader" --savedir "<savedir>"
 - 用 DSH 插件管理器安装本目录（`plugin_manager install_bundle`），它会把本包放入 profile 的 `node_modules` 并激活 `cordis.patch.yml`。
 - `cordis.patch.yml` 会 `insert` 一行 `@deepseek-ai/dsh-mcp-client`（`serverName: terraria`，stdio，`failOnStartupError: true`）。server 路径由表达式在运行时解析：`DSH_TERRARIA_SERVER_MJS` → `$DSH_PROFILE_DIR/node_modules/{dsh-terraria,@bluefish/dsh-terraria}/server.mjs` → `$DSH_HOME/profiles/$DSH_PROFILE/node_modules/...`。
 - 若手工把目录放进 profile，请确保 DSH 重启后加载到 patch；`serverName` 冲突时改 `cordis.patch.yml` 里的 `serverName`（工具前缀会随之变成 `mcp__<serverName>__*`）。
-- 验证：`terraria_status` 返回 `connected=false` 表示模组没写状态 / 桥接目录不对；`paused=true` 或 `mode=LEARNING` 时不执行动作；暂停后必须在**游戏内人工确认**才能恢复（按 F9 或输入 `/bridge resume`），控制器发出的 `resume` 会被模组以 `rejected: resume requires in-game human confirmation` 拒绝。
+- 验证：`terraria_status` 返回 `connected=false` 表示模组没写状态 / 桥接目录不对；`paused=true` 或 `mode=LEARNING` 时不执行动作；暂停后必须在**游戏内人工确认**才能恢复（输入 `/bridge resume`，或在游戏键位里自己给 `PauseAI` 绑一个键），控制器发出的 `resume` 会被模组以 `rejected: resume requires in-game human confirmation` 拒绝。
 
 ---
 
-## 5. 提供的工具（9 个）
+## 5. 提供的工具（11 个）
 
 | 工具 | 作用 |
 |---|---|
 | `terraria_status` | 只读：角色/世界/暂停与学习状态、队列、最近任务与回执；附 `env`（Terraria/tModLoader/模组/协议版本）、`notebook` 计数、`diary` 提醒、事件环 `eventSeq/events`（传 `sinceEventSeq` 取增量，`eventsTruncated=true` 表示你漏看了被挤掉的事件） |
-| `terraria_control` | `pause` / `stop` / `clear` 有效；`resume` 仅请求，模组拒绝自动恢复（须游戏内 F9 或 `/bridge resume` 人工确认）；**不能**切 PLAY/LEARNING/DEV |
-| `terraria_do` | 提交 1–24 条 PLAY 白名单动作，阻塞等待任务结果（默认 15s、最多 50s）；发送前本地结构预检，`dryRun:true` 只预检并返回游戏快照、不写文件不占租约；返回带本次任务期间的新事件 `events/eventsTruncated` 与 `wallMs`，附 `diaryReminder`（只提醒不拦动作）；超时即释放租约，模组 TTL 到期自动暂停并停止任务 |
+| `terraria_control` | `pause` / `stop` / `clear` 有效；`resume` 仅请求，模组拒绝自动恢复（须游戏内 `/bridge resume` 或自行绑定的 `PauseAI` 键人工确认）；**不能**切 PLAY/LEARNING/DEV |
+| `terraria_do` | 提交 1–24 条 PLAY 白名单动作，阻塞等待任务结果（默认 15s、最多 50s）；发送前本地结构预检，`dryRun:true` 只预检并返回游戏快照、不写文件不占租约；返回带本次任务期间的新事件 `events/eventsTruncated` 与 `wallMs`，附 `diaryReminder`（只提醒不拦动作）；超时即释放租约，模组 TTL 到期自动暂停并停止任务。轮询会按 `state.tick` 实测游戏 tick 速率：低于 60 tick/s 时墙钟预算按 `60/tps` 放大（最多 4 倍），避免慢机器上误判超时导致安全暂停 |
 | `terraria_task` | 只读查询任务与回执（含 `risk`、`elapsedMs`、`elapsedTicks`、任务 `wallMs`）与当前事件环，不续租 |
+| `terraria_actiontree` | 动作树（模块①）：`list` 列出内置与自定义动作模板（名字/说明/参数）；`run` 用 `name` + `params` 展开成玩家级 ops 后走和 `terraria_do` 完全相同的校验/租约/回执流程，`dryRun:true` 只展开不执行。内置树：`walk-to / climb-rope / move-cursor / use-tile / heal / pickup / select-attack / craft / say`；自定义树写在项目根 `actiontrees.json`（`steps` 支持 `"$参数名"` 替换与 `{"tree":名字,"params":{...}}` 嵌套） |
 | `terraria_notebook` | 调查手记（存桥接目录 `notebook.json`，模组不读写）：`list`/`get`/`add`/`update`；三态 `guess`/`confirmed`/`refuted` + 证据（回执编号/观测，不存截图）+ `history` + claim 去重；写入要求 `connected=true` |
 | `terraria_diary` | 鲸鱼日记（`diary.jsonl`，每游戏日一条）：`write`/`list`/`get`；`events` 1–5 条 + `feeling` + `keep`；同日再写被拒；可 `day` 补写过去某天（`late:true`）；天黑未写只在返回里提醒，不拦动作，补写后提醒消失 |
 | `terraria_toolbench` | 只读工具台：`run` + `section` = `overview` / `info` / `location` / `time` / `inventory` / `tools` / `storage` / `kills` / `map` / `env`；数据来自 `state.json` + 模组写的 `toolbench.json`，带 `tick/ageMs` 新鲜度 |
+| `terraria_learn` | 学习回放（只读 `learn.jsonl`，不产生游戏动作）：`summary` 会话一览与统计；`paths` 把 LEARNING 模式录下的真实玩家输入切段成「动作路径」（向右走/向左走/跳跃/使用物品攻击/右键交互/下蹲/静止，按 tick 连成段，动作或手持物切换、断档 >40 tick 切开；可按 `session` 过滤、`limit` 取最近 N 段）；`sync` 写成桥接目录的 `learned-paths.json` 与 `learned-paths.md` |
 | `terraria_lookup` | 游戏资料查询（模块③，离线资料包，不联网）：`query` + `kind` = `auto` / `status` / `item` / `recipe` / `npc` / `drops` / `page` / `title`；物品中英文名/内部名/数字 ID 都能查，返回配方（中文维基 cargo + crafting-data 英文数据合并）、用途、掉落、缓存页与标题搜索；`kind=status` 列数据包文件与条数 |
 | `terraria_diagnose` | 模组排错（模块④，只读诊断）：`section` = `overview` / `checks` / `files` / `logs` / `explain` / `all`；读 `hello/state/heartbeat/cmd/ack/audit/diag/learn/toolbench` 生成检查项（`BRIDGE_NOT_RUNNING`、`GAME_PAUSED`、`HEARTBEAT_STALE`、`CMD_UNACKED`、`AUDIT_MALFORMED`、`DIAG_EVENTS` 等）与解释（暂停原因/失败 reason/错误码），`writeReport:true` 落盘 `diagnose-report.md/.json` |
 
 > 模块③数据包默认在 `../wiki-data`（相对 `dsh-terraria`），可用环境变量 `TERRARIA_WIKIDATA` 覆盖；模块④默认读 `TERRARIA_AGENTBRIDGE_DIR` 或 `Documents/My Games/Terraria/tModLoader/AgentBridge`。
 
-**动作白名单**：`wait, walk, jump, climb, goto, mine, attack, select, heal, pickup, place, craft, say`。
-`climb{ms}` 只按“上”键攀爬附近绳梯，不跳不离开绳。不支持传送/无敌/生成物品等开发者动作。
+**动作白名单**：`wait, walk, jump, climb, cursor, click, goto, mine, attack, select, heal, pickup, place, craft, say`（共 15 个）。
+`climb{ms}` 只按“上”键攀爬附近绳梯，不跳不离开绳。
+`cursor{x,y,ms}` 把游戏内虚拟鼠标指针移到方块 (x,y) 上并停住（`Main.mouseX/Y`，只影响游戏内，不动系统光标）；`click{x,y,button,ms}` 先在 (x,y) 上按住 `button`（`right`=使用方块：开关门/开箱/坐下等 `controlUseTile`，`left`=使用手持物 `controlUseItem`），默认 `button=right`、`ms=90`。两者都在物理更新前由 `SetControls` 注入，和玩家自己按鼠标同一条游戏逻辑。
+`attack` 的目标选择同时包含敌对 NPC 与 critter（`damage<=0` 但 `catchItem>0` 的兔子/松鼠等也能被瞄准），但伤害仍按武器本身修正走游戏原生结算。
+不支持传送/无敌/生成物品等开发者动作。
 
 **回执语义**：`done` 只表示脚本走完；是否挖到/走到/爬到/拾取到，要读每条回执的 `status`、`reason` 与 `evidence.checks`。`jump`/`climb` 的按键在同 tick 生效，需接 `wait` 或读新状态确认位移。
 
@@ -121,25 +126,26 @@ node scripts/tml.mjs run --tmodloader "<...>/tModLoader" --savedir "<savedir>"
 dsh-terraria/
 ├─ package.json            DSH bundle 清单（dsh.bundle.patch → cordis.patch.yml）
 ├─ cordis.patch.yml        MCP 行（!!js 便携解析 server 与 node）
-├─ server.mjs              stdio MCP server（装配四模块共 9 工具；stdout 仅协议；错误作 isError 返回）
+├─ server.mjs              stdio MCP server（装配四模块共 11 工具；stdout 仅协议；错误作 isError 返回）
+├─ actiontrees.json        自定义动作树示例（heal-and-pickup / walk-and-use），可自行增删
 ├─ bridge-client.mjs       兼容入口 → modules/bridge/index.mjs（旧 import 路径仍可用）
 ├─ notebook.mjs            兼容入口 → modules/interaction/notebook.mjs
 ├─ toolbench.mjs           兼容入口 → modules/interaction/toolbench.mjs
-├─ modules/bridge/         ① 游戏接入与控制：protocol.mjs（ops 白名单/预检）、client.mjs（闸门/租约/会话/任务）、tools.mjs（status/control/do/task）、index.mjs
-├─ modules/interaction/    ② AI 角色互动：notebook.mjs（手记/日记）、toolbench.mjs（工具台）、tools.mjs、index.mjs
+├─ modules/bridge/         ① 游戏接入与控制：protocol.mjs（ops 白名单/预检）、client.mjs（闸门/租约/会话/任务）、actiontree.mjs（动作树模板）、tools.mjs（status/control/do/task/actiontree）、index.mjs
+├─ modules/interaction/    ② AI 角色互动：notebook.mjs（手记/日记）、toolbench.mjs（工具台）、learning.mjs（学习/经验）、tools.mjs、index.mjs
 ├─ modules/gamedata/       ③ 游戏资料查询：gamedata.mjs、index.mjs（terraria_lookup）
 ├─ modules/diagnostics/    ④ 模组排错：diagnose.mjs（检查/解释/报告）、index.mjs（terraria_diagnose）
 ├─ locale/{en,zh}.json     插件页文案（meta.detail → README.md）
 ├─ icon.svg
 ├─ scripts/tml.mjs         模组构建/打包/运行辅助（无硬编码路径）
-├─ mod/AgentBridge145/     1.4.5 模组源码（AgentBridge.cs, Toolbench.cs, Pathing.cs, build.txt v0.8, …）
+├─ mod/AgentBridge145/     1.4.5 模组源码（AgentBridge.cs, Toolbench.cs, Pathing.cs, build.txt v0.9, …）
 ├─ test/                   fake-mod.mjs + notebook/toolbench/bridge/gamedata/diagnostics 五份直跑测试
 └─ .gitignore
 ```
 
 - **模组侧**：文件桥（`hello.json`、`state.json`、`cmd.json`、`heartbeat.json`、`ack.json`、`seq.txt`、`audit.log`、`toolbench.json`）维护 `TaskState`、逐操作 `receipts`、暂停原因与审计；校验心跳会话与递增计数，TTL 过期后暂停并停止当前与排队动作。控制操作（pause/resume/stop）也走 `cmd.json` 的 ops，回执落在 `state.json` 的 `receipts`，**没有**单独的 control 文件。模组每 tick 维护最多 80 条的事件环（`eventSeq/events`：damaged/op/task/world/paused/resumed/mode/killed/day/dusk/died/weather/event）；`Precheck` 在 `Step` 出队后按风险分级（low/medium/high/control）与 `WorldGen.InWorld(±2)` 二次校验，失败即 `rejected` + 审计 + 事件，不执行动作。
 - **模组侧新增 `Diag()` 诊断事件**：`diag.jsonl` 每行 JSON（`t/real/level/code/session/mode/msg/data`），只在启动、暂停、失败/被拒回执、异常、坏包、审计损坏等关键点写；超过 2MB 轮转成 `diag.old.jsonl`。模块④的 `terraria_diagnose` 读它生成 `DIAG_EVENTS` 检查项。
-- **键位对齐游戏设置**：暂停键 `PauseAI`（默认 F9）、DEV 切换 `ToggleDevMode`（默认 F8）、模式轮换 `CycleMode`（默认 V）都用 `KeybindLoader.RegisterKeybind` 注册，玩家可在游戏「设置 → 键位 → AgentBridge145」重绑；聊天/UI 里的键名用 `KeyLabel()` 读当前绑定，不再硬编码 `Keys.V`。
+- **键位对齐游戏设置**：暂停键 `PauseAI`（**默认不绑定**，`Keys.None`——F9 已被玩家用作物品栏快捷键，避免冲突）、DEV 切换 `ToggleDevMode`（默认 F8）、模式轮换 `CycleMode`（默认 V）都用 `KeybindLoader.RegisterKeybind` 注册，玩家可在游戏「设置 → 键位 → AgentBridge145」重绑；聊天/UI 里的键名用 `KeyLabel()` 读当前绑定，不再硬编码 `Keys.V`。暂停恢复同样可用 `/bridge resume`。
 - **治疗走原生**：`heal` 与 `hold{keys:[quickheal]}` 设 `p.controlQuickHeal`（对齐游戏 H 键快捷治疗），不直接改 `statLife`；`select` 用 `p.selectedItem = slot` 选热键栏，不改背包槽位。
 - **模组侧新增** `Toolbench.cs`（partial `Bridge` + `BridgeGlobalNPC`）：持久化 `dayNum` / 击杀 / 死亡；`ModPlayer.OnHitNPCWithItem/OnHitNPCWithProj` 记 3 秒 DPS 窗口；`GlobalNPC.OnKill` 记击杀（过滤友好/城镇/雕像/TargetDummy）；每 30 tick 宝箱快照（10 格内）；每 tick 8×16 格地图粗扫（`Main.Map[x,y].Light > 0.01`）；每 90 tick 写 `toolbench.json`（`schema:1`）。
 - **控制器侧**：工具返回后不再后台续租，避免 DSH 退出后仍被驱动。
@@ -151,8 +157,8 @@ dsh-terraria/
 
 - **风险分级与执行前二次校验**：`RiskName(op)` 分 low/medium/high/control（high 为 tp/god/smite/spawn/dig 等 DEV 动作，必须 `_dev`）；`Precheck` 在出队后再次检查审计损坏/暂停/`Allowed`/高风险管理/坐标世界边界，失败写 `receipt(status=rejected)`、`Audit("precheck", ...)` 并返回。回执带 `risk`、`elapsedMs`、`elapsedTicks`，任务带 `wallMs`。
 - **事件环与游标**：模组最多保留 80 条事件（`eventSeq/events`）；`terraria_status(sinceEventSeq)`、`terraria_do`、`terraria_task` 返回按游标过滤的新增事件，`eventsTruncated=true` 表示中间有事件被环挤掉。控制器 `preflightOps` 在发送 `cmd.json` 前做本地结构预检（世界边界 / 暂停 / LEARNING / 死亡 / 背包快照警告），`doTask({dryRun:true})` 只预检不落盘。
-- **权限闸门在模组侧，不止在控制器**：`server.mjs` 只有 13 个 PLAY 白名单动作；模组 `Allowed()` 再按审计/暂停/模式复核：PLAY 拒 DEV op 与合成输入类 op（`hold`/`use`/`dig`/`hover`），`find`/`scan`/`nav` 的 `range` 限到 40；LEARNING 只记录真实输入，不执行 `cmd.json`。PLAY 对外只暴露这 13 个玩家级动作，内部走真实输入；`hold`/`use`/`dig` 是合成输入原语，按设计在 PLAY 被拒。
-- **安全暂停持久（fail-closed）**：暂停状态不被“重进世界 / 切模式 / 控制器 resume”清除；`OnWorldLoad` 与 `SetMode` 保留 `_paused/_pauseReason`；cmd `resume` 回执 `rejected: resume requires in-game human confirmation`。只有游戏内人工确认（F9、`/bridge resume`、配置面板取消暂停）能解除。
+- **权限闸门在模组侧，不止在控制器**：`server.mjs` 只有 15 个 PLAY 白名单动作；模组 `Allowed()` 再按审计/暂停/模式复核：PLAY 拒 DEV op 与合成输入类 op（`hold`/`use`/`dig`/`hover`），`find`/`scan`/`nav` 的 `range` 限到 40；LEARNING 只记录真实输入，不执行 `cmd.json`。PLAY 对外只暴露这 15 个玩家级动作，内部走真实输入；`hold`/`use`/`dig` 是合成输入原语，按设计在 PLAY 被拒。
+- **安全暂停持久（fail-closed）**：暂停状态不被“重进世界 / 切模式 / 控制器 resume”清除；`OnWorldLoad` 与 `SetMode` 保留 `_paused/_pauseReason`；cmd `resume` 回执 `rejected: resume requires in-game human confirmation`。只有游戏内人工确认（`/bridge resume`、自行绑定的 `PauseAI` 键、配置面板取消暂停）能解除。
 - **审计哈希链**：`audit.log` 每条含 `prev`/`hash`（SHA256，`prev` 指向上一条 `hash`）；启动 `LoadAuditTail` 验链（首行不比对 `prev`）；运行中以文件字节长度 `_auditLen` 检出追加篡改 → `audit-tampered` 暂停；坏链/写失败各自暂停。
 - **会话、序号、租约**：只接受与 `hello.json` 当前 session 一致的 `cmd.json`；`seq.txt` 持久化 `_lastSeq` 去重；`heartbeat.json` 的 `controller`/`counter`/`ttl_ms` 递增心跳，TTL 到期且仍有任务/队列 → `lease-expired` 暂停；控制器 `freshMs=4000` 判活，拿没刷新的 `state.json` 下结论是错的。
 - **不透视**：`Toolbench.cs` 只快照 10 格内已见/已开的宝箱（每 30 tick）；地图只用已探索区域（`Main.Map[x,y].Light > 0.01`）粗扫（每 tick 8×16 格）；TEdit 导出的整图 tile 索引/早期探图资料只能 DEV 规划或人类参考，不得进入 PLAY 决策（等于全图透视）。
@@ -181,7 +187,7 @@ dsh-terraria/
 | `notebook.json` / `diary.jsonl` | 控制器 | 手记 / 日记（模组不碰） |
 
 - **会话与回执**：任务终态 `done` / `failed` / `stopped`（被 stop/pause/租约过期/冒烟中止）；回执 `{seq, op, status, reason, tick, task_id, evidence}`，`status` ∈ success/rejected/failed/timeout/partial；**rejected 不计失败**。`resume` 控制 op 在模组侧被拒绝（仅游戏内人工确认可解暂停）；receipts 保留 50 条。
-- **暂停**：自动触发：死亡、连续失败 3 次、审计损坏/写失败、回执积压 > 200、配置、租约过期，`smoke` 冒烟；手动：`/bridge pause`、F9、控制器 `pause`。**只有游戏内人工确认（F9 / `/bridge resume` / 配置取消勾选）能解除暂停**，重进世界、切模式、控制器 `resume` 都不清。
+- **暂停**：自动触发：死亡、连续失败 3 次、审计损坏/写失败、回执积压 > 200、配置、租约过期，`smoke` 冒烟；手动：`/bridge pause`、自行绑定的 `PauseAI` 键（默认未绑定）、控制器 `pause`。**只有游戏内人工确认（`/bridge resume`、自行绑定的 `PauseAI` 键、配置取消勾选）能解除暂停**，重进世界、切模式、控制器 `resume` 都不清。
 - **模式**：`/agentbridge mode player|learning|dev`（PLAY / LEARNING 只记录真实输入不执行 cmd 动作 / DEV）；1.4.5-dev 无公开 `ModLoader.Reload()`，重载需游戏 UI 点击；重启回到 PLAY。
 
 ---
@@ -232,6 +238,10 @@ dsh-terraria/
 
 **2027-01-02 四模块整改（按用户“以游戏本身运行逻辑为前提，结合数据包和 getting started”）**：源码拆成 `modules/{bridge,interaction,gamedata,diagnostics}`，根下旧的三个入口文件改为兼容 re-export；`server.mjs` 升 0.3.0 并装配 9 个工具（新增 `terraria_lookup` 与 `terraria_diagnose`）；新增 `test/gamedata.test.mjs`（5 用例）与 `test/diagnostics.test.mjs`（6 用例）；`bridge.test.mjs` 增补键位注册与 `Diag()` 源码断言。模组侧：三个键位改用 `KeybindLoader.RegisterKeybind`（`CycleMode` 默认 V，游戏内可重绑，`ApplyControls` 不再硬编码 `Keys.V`）；`select` 改为 `p.selectedItem`；`heal` 走 `p.controlQuickHeal`（原生 H 键）；新增 `Diag()` 写 `diag.jsonl`（启动/暂停/失败回执/坏包/异常/审计损坏，超 2MB 轮转）。**验证**：`node test/notebook.test.mjs` 5/5、`toolbench.test.mjs` 10/10、`bridge.test.mjs` **13/13**、`gamedata.test.mjs` 5/5、`diagnostics.test.mjs` 6/6（共 **39** 项，本机直跑通过）；`node scripts/tml.mjs build` 编译 **0 错误 / 62 警告**，打包 **69,939 B**。**未实机验证**（Steam 未启动，键位/治疗/`diag.jsonl` 只做了源码、单测与编译验证）。
 
+**2027-01-03 上机测试整改（lease-expired 排错 + 4 项待办主体，单测全绿，实机待验证）**：①排错 `lease-expired`：实测本机游戏约 16 tick/s，`doTask` 用墙钟 `performance.now()` 计时但 `timeoutMs` 按 60 tick/s 的 tick 预算换算，18s 任务在 6.9s 时误判超时、释放租约，模组 TTL 到期后触发安全暂停；修复=控制器按 `state.tick` 实测 tps 把墙钟预算按 `60/tps` 放大（最多 4 倍），模组每 tick 调 `PollHeartbeat()`（原为每 5 tick）、`WriteHello/WriteState` 由 30 tick 改为 10 tick。②新增 PLAY op `cursor{x,y,ms}`（把 `Main.mouseX/Y` 虚拟指针移到方块上）与 `click{x,y,button,ms}`（`right`=使用方块 `controlUseTile`，`left`=使用手持物 `controlUseItem`，默认 right/90ms），在 `SetControls` 注入；新增工具 `terraria_actiontree`（内置 9 棵树 + 项目根 `actiontrees.json` 自定义/嵌套树，`list`/`run`/`dryRun`，工具共 10 个）。③`attack` 目标选择加 critter 例外（`damage<=0` 但 `catchItem>0` 可被瞄准）。④`PauseAI` 默认键由 F9 改为 `Keys.None`（F9 与玩家物品栏冲突），resume 提示统一为 `/bridge resume` 或自行绑定键。**验证**：`node --test test/` **41/41**（bridge 15、notebook 5、toolbench 10、gamedata 5、diagnostics 6；跑前需清 `TERRARIA_AGENTBRIDGE_DIR`，否则 toolbench 的 `NO_BRIDGE_DIR` 用例会读到真实目录）；`build.txt` 升至 **0.9**，`node scripts/tml.mjs build` 编译 **0 错误 / 62 警告**，打包 **70,408 B**（SHA256 前缀 `B54A9646982C`），已同步 `devtest\Mods` 与 `tml\Mods`（三处哈希一致）。**实机验证待做**（游戏已退出；cursor/click、键位、攻击 critter、动作树都还没在游戏里跑过）。
+
+**2027-01-03 控制回执偶发失败修复（发布 v0.4.0 前，`node --test test/` 43/43）**：修复 `terraria_control pause/resume` 偶发读到 `accepted:'unknown'`（无 game）导致 `bridge.test.mjs` 偶发失败——`test/fake-mod.mjs` 的 `_writeJson` 改为原地写（去 Windows 临时文件 rename 的 EPERM 竞态）；控制器 `modules/bridge/client.mjs` 的 `_readJson` 读失败退避重读 2 次、`doTask` 在 300ms 无新 poll 时重置 tps 采样、租约丢失（`lease-expired`）时 `timedOut: true` 且 `ok:false`。验证：`node --test test/` **43/43**（新增 `test/learning.test.mjs` 2 项，bridge 15、notebook 5、toolbench 10、gamedata 5、diagnostics 6）；单文件 `bridge.test.mjs` 连跑 6 次全过、控制回执探针 80/80、并行 50/50 超时用例全过；`npm test` 脚本补上 `learning.test.mjs`。`build.txt` 0.9 重新构建 **0 错误 / 60 警告**，打包 **70,408 B**，SHA-256 `8c584e051f05a2ae87c3e51d215620cc5342b2614286e1111911295543c2e555`，已同步 `devtest\Mods` 与 `tml\Mods`（三处哈希一致）。**实机验证待做**（发布后测试）。
+
 **已知限制**：PLAY 白名单没有下键/绳降动作（`climb` 只上爬，合成输入原语 `hold` 在 PLAY 被拒）；需要时新增玩家级动作而不是放开 `hold`。手记/日记不随世界回档。控制器侧已记录 `wallMs`/`elapsedMs`/`elapsedTicks`，但还没有 v4.4 要求的强制操作预算/时间盒，当前以 `terraria_do` 15s/50s 超时 + 连续失败 3 次暂停 + TTL 租约作临时护栏，属后续项。
 
 **移除**：DSH 插件管理器移除本 bundle + tModLoader 禁用 AgentBridge145。移除不改游戏存档；正在执行的动作会因心跳停止在 TTL 到期后自行停止。
@@ -241,4 +251,4 @@ dsh-terraria/
 - 仓库：<https://github.com/survive202001-lab/dsh-terraria>
 - 许可：MIT（见 `LICENSE`）。
 - **当前为开发预览**：上面的待实机验收项尚未完成；欢迎先用测试角色和隔离存档试用，不要直接在真实生存档上首次测试破坏性动作。
-- 发布记录：首个公开版本 v0.2.0；tag **v0.2.1**（2027-01-02，含 P5/P6 与暂停整改）；tag **v0.2.2**（2027-01-02，含事件环/回执耗时/风险分级执行前二次校验/控制器 dry-run 预检，已推送 GitHub 预发布）；tag **v0.3.0**（2027-01-02，四模块整改：`modules/{bridge,interaction,gamedata,diagnostics}`、9 工具、键位对齐游戏设置、原生快捷治疗、`diag.jsonl` 诊断流，39 项单测全绿，待实机验证）；问题与改进建议请提 Issue。
+- 发布记录：首个公开版本 v0.2.0；tag **v0.2.1**（2027-01-02，含 P5/P6 与暂停整改）；tag **v0.2.2**（2027-01-02，含事件环/回执耗时/风险分级执行前二次校验/控制器 dry-run 预检，已推送 GitHub 预发布）；tag **v0.3.0**（2027-01-02，四模块整改：`modules/{bridge,interaction,gamedata,diagnostics}`、9 工具、键位对齐游戏设置、原生快捷治疗、`diag.jsonl` 诊断流，39 项单测全绿，待实机验证）；tag **v0.4.0**（2027-01-03，11 工具：新增 `terraria_actiontree` 动作树与 `terraria_learn` 学习回放；模组 0.9 新增 `cursor`/`click` 虚拟指针与点击 op、critter 目标攻击、`PauseAI` 默认改 `Keys.None`；修复控制回执偶发失败（原地写/退避重读/tps 停滞重置/`lease-expired` 标 `timedOut`）；单测 43/43 全绿，实机待验证）；问题与改进建议请提 Issue。

@@ -6,3 +6,4 @@ mod/**/*.tmod
 test/evidence/
 .DS_Store
 Thumbs.db
+test-run.txt

@@ -2,6 +2,7 @@
 // 数据层在 notebook.mjs / toolbench.mjs；这里负责装配到 bridge 目录上的读写会话，并给 MCP 工具定义。
 import { createNotebookStore, NotebookError, NOTEBOOK_KINDS, NOTEBOOK_STATUSES } from './notebook.mjs';
 import { createToolbenchReader, TOOLBENCH_SECTIONS } from './toolbench.mjs';
+import { summarizeLearn, extractPaths, readLearn, syncLearn, LearningError } from './learning.mjs';
 import { BridgeError } from '../bridge/protocol.mjs';
 
 export { NOTEBOOK_KINDS, NOTEBOOK_STATUSES, TOOLBENCH_SECTIONS };
@@ -24,6 +25,10 @@ export function createInteraction(client, options = {}) {
     try { return call((s) => s.diaryStatus())?.reminder || ''; } catch { return ''; }
   };
   const toolbench = (args = {}) => createToolbenchReader({ dir, now }).read(args);
+  // ---- 学习回放（LEARNING 模式录到的真实操作 → 动作路径） ----
+  const learnSummary = () => summarizeLearn(readLearn(dir).samples);
+  const learnPaths = (opts = {}) => extractPaths(readLearn(dir).samples, { session: opts.session || undefined, limit: opts.limit || 0 });
+  const learnSync = (opts = {}) => syncLearn(dir, { session: opts.session || '', outDir: opts.outDir || '' });
 
   return {
     // ---- 手记 ----
@@ -38,6 +43,10 @@ export function createInteraction(client, options = {}) {
     diaryGet: (day) => call((s) => s.getDiary(day)),
     // ---- 工具台（只读） ----
     getToolbench: (args = {}) => toolbench(args),
+    // ---- 学习回放 ----
+    learnSummary,
+    learnPaths,
+    learnSync,
     // ---- 给 bridge 的 status / do 结果附上提醒与计数（不拦动作） ----
     diaryReminder: reminder,
     applyToStatus(view) {
@@ -133,6 +142,31 @@ export function createInteractionTools(interaction) {
         const r = interaction.getToolbench({ section: args.section || 'overview', query: args.query || '', npc: args.npc || '', around: args.around || null });
         if (r && r.error) throw new BridgeError(r.error, r.message || r.error);
         return r;
+      },
+    },
+    {
+      name: 'terraria_learn',
+      description: '学习回放（只读 learn.jsonl，不产生游戏动作）：把模组在 LEARNING 模式录下的真实玩家输入同步成可读的「动作路径」。learn.jsonl 在桥接目录，每行一个采样（session/t/ts/x/y/left/right/jump/down/use/use_tile/mouse_left/mouse_right/mouse_x/mouse_y/held）。action=summary 会话一览与统计（采样数、tick 范围、按键计数、手持物）；paths 取动作路径（同 session 内：右键交互/使用物品攻击/跳跃/向左走/向右走/下蹲/静止，动作或手持物变化、或断档>40 tick 切段；可按 session 过滤、limit 取最近 N 段）；sync 把结果写成桥接目录的 learned-paths.json 与 learned-paths.md（可选 session/outDir）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['summary', 'paths', 'sync'] },
+          session: { type: 'string', maxLength: 80 },
+          limit: { type: 'integer', minimum: 1, maximum: 500 },
+          outDir: { type: 'string' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        try {
+          switch (args.action) {
+            case 'summary': return interaction.learnSummary();
+            case 'paths': return { session: args.session || null, episodes: interaction.learnPaths({ session: args.session, limit: args.limit }) };
+            case 'sync': return interaction.learnSync({ session: args.session, outDir: args.outDir });
+            default: throw new BridgeError('BAD_ARGS', 'action 只能是 summary / paths / sync');
+          }
+        } catch (e) { if (e instanceof LearningError) throw new BridgeError(e.code, e.message, e.details); throw e; }
       },
     },
   ];
