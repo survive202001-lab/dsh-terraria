@@ -24,6 +24,9 @@ export class FakeMod {
     this.paused = false;
     this.pauseReason = '';
     this.mode = 'play';
+    this.eventSeq = 0;
+    this.events = [];
+    this.eventsMax = 80;
     this.timer = null;
     this.dayNum = options.dayNum ?? 5;
     this.isDay = options.isDay ?? true;
@@ -51,6 +54,7 @@ export class FakeMod {
       tick: this.tickNo, status: this.paused ? 'paused:' + this.pauseReason : (this.work[0]?.c.op || 'idle'),
       queue: Math.max(0, this.work.length - 1), mode: this.mode, paused: this.paused, pauseReason: this.pauseReason, session: this.session,
       failStreak: 0, held: extra.held ?? { name: h.name, dmg: h.dmg, useTime: h.useTime, pick: h.pick, axe: h.axe ?? 0, hammer: h.hammer ?? 0, kinds: h.pick > 0 ? ['pick'] : [] },
+      eventSeq: this.eventSeq, events: this.events,
       env: { terraria: '1.4.5.8', tml: 'v9999.0 1.4.5 Dev', mod: '0.2', protocol: '1' },
       world: { id: 4242, name: 'Fake World', day: this.isDay, time: this.time, dayLength: 54000, nightLength: 32400, dayNum: this.dayNum, hardmode: false, blood: false, difficulty: 'classic', tiles: [4200, 1200], spawn: [100, 200] },
       p: { x: 100.0, y: 200.0, px: 1608, py: 3200, hp: 100, hpMax: 100, mp: 20, mpMax: 20, dead: false, buffs: [], held: h.name, inv: [['CopperPickaxe', 1], ['Torch', 12], ['Compass', 1]] },
@@ -106,6 +110,11 @@ export class FakeMod {
   _receipt(seq, op, taskId, status, reason = '', evidence = { op, checks: [{ name: 'simulated', ok: true }] }) {
     this.receipts.push({ seq, op, status, reason, tick: this.tickNo, task_id: taskId, evidence });
     if (this.receipts.length > 160) this.receipts.splice(0, this.receipts.length - 120);
+    this._emit('op', { op, status });
+  }
+  _emit(type, data = {}) {
+    this.events.push({ seq: ++this.eventSeq, tick: this.tickNo, type, ...data });
+    if (this.events.length > this.eventsMax) this.events.splice(0, this.events.length - this.eventsMax);
   }
   _task(taskId) { return this.tasks.find((t) => t.id === taskId); }
   _finish(taskId) {
@@ -115,6 +124,7 @@ export class FakeMod {
       t.endedTick = this.tickNo;
       t.state = t.stopped > 0 ? 'stopped' : (t.failed > 0 ? 'failed' : 'done');
       t.reason = t.state === 'done' ? '' : (t.lastReason || t.state);
+      this._emit('task', { id: t.id, state: t.state });
     }
   }
   _stopAll(reason) {
