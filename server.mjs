@@ -25,7 +25,7 @@ const TOOLS = [
   },
   {
     name: 'terraria_control',
-    description: '发送控制指令：pause（立即安全暂停并停止队列）、resume（继续）、stop（停止当前与排队动作）、clear（同 stop 的软清空）。暂停后必须先显式 resume 才能动作。仅返回短回执，不改变长期模式。',
+    description: '发送控制指令：pause（立即安全暂停并停止队列）、resume（请求恢复；仅游戏内人工确认后由模组接受，控制器自动 resume 会被拒绝）、stop（停止当前与排队动作）、clear（同 stop 的软清空）。暂停后需游戏内按 F9 或输入 /bridge resume 人工确认才能动作。仅返回短回执，不改变长期模式。',
     inputSchema: {
       type: 'object',
       properties: { action: { type: 'string', enum: ['pause', 'resume', 'stop', 'clear'] } },
@@ -171,7 +171,7 @@ async function handle(msg) {
           protocolVersion: typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '2024-11-05',
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER,
-          instructions: '泰拉瑞亚日常辅助（AgentBridge 模组）。先 terraria_status 确认 connected 且未暂停（顺便看 env 版本、notebook 计数、diary 提醒）；用 terraria_do 提交小步动作；遇到 paused/lease-expired/dead 先读状态和原因，用户确认后再 terraria_control resume。所有动作受模组安全暂停、租约和回执保护。调查手记用 terraria_notebook，鲸鱼日记用 terraria_diary，只读工具台用 terraria_toolbench（section 取数）。日记提醒只提醒、不拦动作。',
+          instructions: '泰拉瑞亚日常辅助（AgentBridge 模组）。先 terraria_status 确认 connected 且未暂停（顺便看 env 版本、notebook 计数、diary 提醒）；用 terraria_do 提交小步动作；遇到 paused/lease-expired/dead 先读状态和原因，请用户在游戏内按 F9 或输入 /bridge resume 人工确认恢复（控制器发出的 resume 会被模组拒绝）。所有动作受模组安全暂停、租约和回执保护。调查手记用 terraria_notebook，鲸鱼日记用 terraria_diary，只读工具台用 terraria_toolbench（section 取数）。日记提醒只提醒、不拦动作。',
         } });
       case 'ping':
         return reply({ result: {} });

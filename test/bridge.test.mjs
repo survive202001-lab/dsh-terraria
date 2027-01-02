@@ -188,6 +188,75 @@ test('MCP stdio protocol, status, whitelist, task lifecycle and pause/resume', {
   }
 });
 
+test('status exposes env, held kinds, notebook counts and non-blocking night diary reminders', { timeout: 15000 }, async () => {
+  const fake = new FakeMod({ opDelayMs: 40, tickMs: 20, isDay: false, time: 1000, dayNum: 5 }).start();
+  const mcp = new McpChild(fake.dir);
+  try {
+    await sleep(80);
+    await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'node-test', version: '1' } });
+    mcp.sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+    const night = jsonOf(await mcp.call('terraria_status', {}));
+    assert.equal(night.connected, true);
+    assert.deepEqual(night.env, { terraria: '1.4.5.8', tml: 'v9999.0 1.4.5 Dev', mod: '0.2', protocol: '1' });
+    assert.equal(night.held.name, 'CopperPickaxe');
+    assert.deepEqual(night.held.kinds, ['pick']);
+    assert.deepEqual(night.notebook, { guess: 0, confirmed: 0, refuted: 0, total: 0 });
+    assert.equal(night.player.inv, undefined);
+    assert.equal(night.diary.available, true);
+    assert.equal(night.diary.isDay, false);
+    assert.equal(night.diary.writtenToday, false);
+    assert.equal(night.diary.overdue, true);
+    assert.deepEqual(night.diary.overdueDays, [5]);
+    assert.match(night.diary.reminder, /第 5 天的鲸鱼日记还没写/);
+    assert.equal(night.diaryReminder, night.diary.reminder);
+
+    // 提醒只是信息：入夜未写日记时，动作仍可照常执行，并随结果再次提醒。
+    const task = jsonOf(await mcp.call('terraria_do', { title: '夜间提醒不拦动作', ops: [{ op: 'wait', ms: 40 }], timeoutMs: 3000 }));
+    assert.equal(task.ok, true);
+    assert.equal(task.task.state, 'done');
+    assert.match(task.diaryReminder, /第 5 天/);
+
+    const added = jsonOf(await mcp.call('terraria_notebook', { action: 'add', claim: '宝箱在左边', kind: 'place' }));
+    assert.equal(added.id, 'n-0001');
+    const counted = jsonOf(await mcp.call('terraria_status', {}));
+    assert.deepEqual(counted.notebook, { guess: 1, confirmed: 0, refuted: 0, total: 1 });
+
+    const written = jsonOf(await mcp.call('terraria_diary', { action: 'write', events: ['夜巡'], feeling: '安心' }));
+    assert.equal(written.entry.day, 5);
+    assert.equal(written.late, false);
+    assert.equal(written.diary.overdue, false);
+    assert.equal(written.diary.reminder, '');
+    const afterWriting = jsonOf(await mcp.call('terraria_status', {}));
+    assert.equal(afterWriting.diary.writtenToday, true);
+    assert.equal(afterWriting.diary.overdue, false);
+    assert.deepEqual(afterWriting.diary.overdueDays, []);
+    assert.equal(afterWriting.diary.reminder, '');
+    assert.equal(afterWriting.diaryReminder, undefined);
+
+    // 跨到第 7 天仍缺第 6 天：先提醒，补写过去天后标 late 且提醒消失。
+    fake.dayNum = 7;
+    fake.isDay = true;
+    fake.time = 1000;
+    fake.writeState();
+    const overdueYesterday = jsonOf(await mcp.call('terraria_status', {}));
+    assert.equal(overdueYesterday.diary.dayNum, 7);
+    assert.deepEqual(overdueYesterday.diary.overdueDays, [6]);
+    const late = jsonOf(await mcp.call('terraria_diary', { action: 'write', day: 6, events: ['补写昨天'], feeling: '踏实' }));
+    assert.equal(late.entry.day, 6);
+    assert.equal(late.late, true);
+    assert.equal(late.diary.overdue, false);
+    assert.equal(late.diary.reminder, '');
+    const afterLate = jsonOf(await mcp.call('terraria_status', {}));
+    assert.equal(afterLate.diary.totalEntries, 2);
+    assert.equal(afterLate.diary.overdue, false);
+    assert.equal(afterLate.diaryReminder, undefined);
+  } finally {
+    await mcp.close();
+    fake.cleanup();
+  }
+});
+
 test('timeout releases the lease, the mod pauses itself and stops work; resume recovers', { timeout: 20000 }, async () => {
   const fake = new FakeMod({ opDelayMs: 8000, tickMs: 15 }).start();
   const client = new BridgeClient({ dir: fake.dir, ttlMs: 500, heartbeatMs: 80 });
@@ -237,4 +306,33 @@ test('bridge not running is reported without waiting', { timeout: 8000 }, async 
   const ctl = await client.control('resume').catch((err) => err);
   assert.ok(ctl instanceof BridgeError);
   assert.equal(ctl.code, 'BRIDGE_NOT_RUNNING');
+});
+
+test('mod safety pause survives world load / mode switch and controller resume is rejected', () => {
+  const cs = fs.readFileSync(path.resolve(HERE, '..', 'mod', 'AgentBridge145', 'AgentBridge.cs'), 'utf8');
+  const onWorldStart = cs.indexOf('public override void OnWorldLoad()');
+  const onWorldEnd = cs.indexOf('void Log(string s)', onWorldStart);
+  assert.ok(onWorldStart >= 0 && onWorldEnd > onWorldStart, 'OnWorldLoad source found');
+  const onWorld = cs.slice(onWorldStart, onWorldEnd);
+  assert.ok(!/_paused\s*=\s*false/.test(onWorld), 'OnWorldLoad must not clear safety pause');
+  const setModeStart = cs.indexOf('void SetMode(int m)');
+  const setModeEnd = cs.indexOf('void SetMode(bool dev)', setModeStart);
+  assert.ok(setModeStart >= 0 && setModeEnd > setModeStart, 'SetMode source found');
+  const setMode = cs.slice(setModeStart, setModeEnd);
+  assert.ok(!/_paused\s*=\s*false/.test(setMode), 'SetMode must not clear safety pause');
+  assert.ok(cs.includes('resume requires in-game human confirmation'));
+  assert.ok(cs.includes('Audit("reject-resume"'));
+});
+
+test('mod WriteState emits one structured held object and keeps the legacy label separate', () => {
+  const cs = fs.readFileSync(path.resolve(HERE, '..', 'mod', 'AgentBridge145', 'AgentBridge.cs'), 'utf8');
+  const start = cs.indexOf('void WriteState()');
+  assert.ok(start >= 0, 'WriteState source found');
+  const body = cs.slice(start, cs.indexOf('\n\t}', start));
+  const heldKeys = body.match(/sb\.Append\(",\\"held\\":/g) || [];
+  assert.equal(heldKeys.length, 1, 'duplicate held key would overwrite the structured object');
+  assert.match(body, /\\"kinds\\":/);
+  assert.match(body, /\\"heldName\\":/);
+  assert.match(body, /\\"env\\":/);
+  assert.match(body, /\\"dayNum\\":/);
 });

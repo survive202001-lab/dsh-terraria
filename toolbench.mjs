@@ -32,10 +32,11 @@ const COMBINED_ITEMS = ['GPS', 'R.E.K.3000', 'GoblinTech', 'PDA', 'CellPhone', '
 
 /** 由背包物品名（英文 ItemID 名）算等效拥有的信息配饰类别与组合件。 */
 export function computeAccessories(itemNames = []) {
-  const names = itemNames.filter((n) => typeof n === 'string');
+  const names = (Array.isArray(itemNames) ? itemNames : []).filter((n) => typeof n === 'string');
   const have = new Set();
   for (const n of names) for (const c of ITEM_CLASSES[n] || []) have.add(c);
-  const combined = COMBINED_ITEMS.filter((c, i, arr) => names.includes(c) && arr.indexOf(c) === i && (c !== 'Shellphone' || !names.includes('ShellPhone')));
+  // 原版拼写是 ShellPhone；旧快照/手写样例里可能用 Shellphone，统一算作同一组合件。
+  const combined = COMBINED_ITEMS.filter((c) => (c === 'Shellphone' ? names.includes(c) || names.includes('ShellPhone') : names.includes(c)));
   const hasByClass = {};
   for (const c of INFO_CLASSES) hasByClass[c] = have.has(c);
   return {
@@ -44,6 +45,17 @@ export function computeAccessories(itemNames = []) {
     combined,
     hasByClass,
   };
+}
+
+function summarizeTools(carried) {
+  const summary = { pick: [], axe: [], hammer: [], other: [] };
+  for (const tool of carried) {
+    for (const kind of tool.kinds) {
+      const bucket = summary[kind] || summary.other;
+      if (tool.item && !bucket.includes(tool.item)) bucket.push(tool.item);
+    }
+  }
+  return summary;
 }
 
 const MOON_NAMES = ['满月', '亏凸月', '下弦月', '残月', '新月', '娥眉月', '上弦月', '盈凸月'];
@@ -98,21 +110,14 @@ export function buildToolsView(toolbench, state) {
   if (tb.tools && (tb.tools.current || Array.isArray(tb.tools.carried))) {
     const carried = (tb.tools.carried || []).map((x) => classifyToolItem(x)).filter(Boolean);
     const current = classifyToolItem(tb.tools.current);
-    const summary = { pick: [], axe: [], hammer: [], other: [] };
-    for (const c of carried) {
-      for (const k of c.kinds) {
-        if (summary[k] && !summary[k].includes(c.item)) summary[k].push(c.item);
-        else if (!summary[k] && !summary.other.includes(c.item)) summary.other.push(c.item);
-      }
-    }
-    return { current, carried, summary, source: 'toolbench.json' };
+    return { current, carried, summary: summarizeTools(carried), source: 'toolbench.json' };
   }
   // 退化：只有 state（旧模组），只能报当前手持
   const held = state?.held && typeof state.held === 'object' ? state.held : null;
   const heldName = held?.name || (typeof state?.p?.held === 'string' ? state.p.held : '');
   const current = held ? classifyToolItem({ slot: null, item: heldName, kinds: held.kinds, pick: held.pick, axe: held.axe, hammer: held.hammer, damage: held.dmg, useTime: held.useTime }) : null;
   const carried = current ? [current] : [];
-  return { current, carried, summary: { pick: [], axe: [], hammer: [], other: [] }, source: 'state.json(fallback)', note: 'toolbench.json 不可用：carried 只含当前手持物' };
+  return { current, carried, summary: summarizeTools(carried), source: 'state.json(fallback)', note: 'toolbench.json 不可用：carried / summary 只含当前手持物' };
 }
 
 // ---------- 构建视图 ----------
@@ -132,6 +137,7 @@ export function buildToolbenchView({ state = null, toolbench = null, section = '
   const warn = [];
   if (!available) warn.push('toolbench.json 不存在或为空：这是一个只写了 state.json 的模组/还没写完第一份快照。以下只用 state.json 能给的字段。');
   else if (stale) warn.push('toolbench.json 不够新鲜（模组停写、游戏暂停/退出或会话变了）；数值可能是旧的。');
+  if (available && ageMs === null) warn.push('toolbench.json 缺少有效的 real 时间戳：ageMs 不可用，只能参考 tick/会话判断新鲜度。');
   if (available && tb.schema !== undefined && tb.schema !== TOOLBENCH_SCHEMA) warn.push(`toolbench.json schema=${tb.schema} 与本控制器期望的 ${TOOLBENCH_SCHEMA} 不一致，字段可能有错位。`);
   const meta = { schema: TOOLBENCH_SCHEMA, section: sec, available, fresh: available ? !stale : null, ageMs, tickGap, sessionMismatch, warnings: warn };
 
@@ -314,7 +320,8 @@ export function buildToolbenchView({ state = null, toolbench = null, section = '
   if (sec === 'info') {
     const infoTb = tb.info || {};
     const readings = {
-      time: time ? {
+      // 键名与 INFO_CLASSES 的 12 类一一对应；clock 即信息配饰“表”的读数。
+      clock: time ? {
         clock: time.clock, dayNum: time.dayNum, isDay: time.isDay, untilDuskSec: time.untilDuskSec, untilDawnSec: time.untilDawnSec,
         hasAccessory: acc.hasByClass.clock,
       } : null,

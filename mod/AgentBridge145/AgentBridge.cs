@@ -325,7 +325,7 @@ public partial class Bridge : ModSystem
 		_failStreak = 0;
 		_leaseActive = false; _leaseRequired = false; _leaseId = ""; _leaseUntilMs = 0;
 		try { WriteHello(true); } catch { }
-		if (!_auditBroken) { _paused = false; _pauseReason = ""; }
+		// fail-closed: 安全暂停不被世界加载顺手清除；只有游戏内人工确认（F9 / /bridge resume / 配置取消暂停）才能解除。
 		try {
 			string f = P("seq.txt");
 			if (File.Exists(f) && int.TryParse(File.ReadAllText(f), out int sq)) _lastSeq = sq;
@@ -445,7 +445,7 @@ public partial class Bridge : ModSystem
 				PruneTasks();
 			}
 			foreach (var c in list) {
-				if (c.op == "resume") { if (_paused) TogglePause(); Receipt2(c, "success", _paused ? "still paused" : "resumed"); Audit("resume", "{\"seq\":" + seq + "}", "ok"); continue; }
+				if (c.op == "resume") { Receipt2(c, "rejected", "resume requires in-game human confirmation (F9 or /bridge resume)"); Audit("reject-resume", "{\"seq\":" + seq + ",\"task_id\":" + J(c.taskId) + "}", "rejected"); Log("rejected resume (human-confirm-only)"); continue; }
 				if (c.op == "pause") { Pause("manual"); Receipt2(c, "success", "paused"); Audit("pause", "{\"reason\":\"manual\"}", "ok"); continue; }
 				if (c.op == "stop") { StopAll("stop-requested"); Receipt2(c, "success", "stopped"); Audit("stop", "{\"seq\":" + seq + "}", "ok"); continue; }
 				string why;
@@ -773,7 +773,8 @@ public partial class Bridge : ModSystem
 		why = "";
 		if (_auditBroken) { why = "audit-broken"; return false; }
 		if (_mode == 2) { why = "learning: passive only"; return false; }
-		if (_paused && c.op != "resume" && c.op != "pause" && c.op != "observe") { why = "paused:" + _pauseReason; return false; }
+		if (c.op == "resume") { why = "resume requires in-game human confirmation"; return false; }
+		if (_paused && c.op != "pause" && c.op != "observe") { why = "paused:" + _pauseReason; return false; }
 		if (!_dev && DevOps.Contains(c.op)) { why = "dev only"; return false; }
 		if (!_dev && (c.op == "hold" || c.op == "use" || c.op == "dig")) { why = "play: synth input only in coding/dev"; return false; }
 		if (!_dev && (c.op == "find" || c.op == "scan" || c.op == "nav")) {
@@ -838,7 +839,8 @@ public partial class Bridge : ModSystem
 		FlushLearn();
 		StopAll("mode-change");
 		_mode = m; _dev = (m == 3); _learning = (m == 2);
-		_q.Clear(); _cur = null; _paused = false; _pauseReason = ""; _failStreak = 0;
+		// 切模式不清安全暂停（fail-closed）：暂停保留到游戏内人工确认恢复。
+		_q.Clear(); _cur = null; _failStreak = 0;
 		ClearTransient();
 		Audit("mode", "{\"to\":\"" + ModeName + "\"}", "ok");
 		Main.NewText("[bridge] mode = " + ModeName, _dev ? Color.OrangeRed : Color.LightGreen);
@@ -1884,7 +1886,10 @@ public partial class Bridge : ModSystem
 		sb.Append(",\"mp\":").Append(p.statMana).Append(",\"mpMax\":").Append(p.statManaMax2);
 		sb.Append(",\"dead\":").Append(p.dead ? "true" : "false");
 		sb.Append(",\"sel\":").Append(p.selectedItem);
-		sb.Append(",\"held\":").Append(J(p.HeldItem != null && !p.HeldItem.IsAir ? ItemName(p.HeldItem.type) : ""));
+		// `held` above is the structured object (name/kinds/tool stats) consumed by
+		// the bridge. Keep the legacy plain item label under a distinct key so it
+		// cannot overwrite that object in the serialized JSON.
+		sb.Append(",\"heldName\":").Append(J(p.HeldItem != null && !p.HeldItem.IsAir ? ItemName(p.HeldItem.type) : ""));
 		sb.Append(",\"def\":").Append(p.statDefense);
 		sb.Append(",\"buffs\":[");
 		int bn = 0;

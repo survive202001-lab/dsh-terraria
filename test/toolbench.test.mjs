@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildToolbenchView, computeAccessories, createToolbenchReader, TOOLBENCH_SECTIONS } from '../toolbench.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { buildToolbenchView, computeAccessories, createToolbenchReader, INFO_CLASSES, INFO_CLASS_LABELS, TOOLBENCH_SECTIONS } from '../toolbench.mjs';
 
 const NOW = Date.parse('2026-12-26T08:00:05Z');
 
@@ -66,8 +69,14 @@ test('信息配饰等效表', () => {
   assert.equal(pda.have.length, 12);
   const phone = computeAccessories(['CellPhone', 'ShellPhone']);
   assert.equal(phone.have.length, 12);
+  assert.ok(phone.combined.includes('CellPhone'));
+  assert.ok(phone.combined.includes('Shellphone'), 'ShellPhone 的另一种大小写写法也识别为组合件');
+  assert.equal(phone.missing.length, 0);
+  assert.deepEqual(INFO_CLASSES.every((c) => phone.hasByClass[c]), true);
+  assert.equal(Object.keys(INFO_CLASS_LABELS).length, 12);
   assert.equal(computeAccessories(['CopperWatch']).hasByClass.clock, true);
   assert.equal(computeAccessories(['UnknownThing']).hasByClass.compass, false);
+  assert.deepEqual(computeAccessories(null).have, [], '非数组输入不抛出');
 });
 
 test('sections：overview / env / info / location / time / inventory / tools / storage / kills / map', () => {
@@ -97,7 +106,8 @@ test('sections：overview / env / info / location / time / inventory / tools / s
   assert.equal(info.info.readings.radar.enemiesNearby, 1, '未戴配饰也返回推算读数');
   assert.equal(info.info.readings.tally.lastKill, null);
   assert.equal(info.info.readings.dps.windowSec, 3);
-  assert.equal(info.info.readings.time.hasAccessory, false);
+  assert.equal(info.info.readings.clock.hasAccessory, false);
+  assert.equal(info.info.readings.clock.clock, '12:00');
   assert.ok(info.info.notes.length > 0);
 
   const loc = view('location');
@@ -147,6 +157,8 @@ test('sections：overview / env / info / location / time / inventory / tools / s
   assert.equal(around.map.around.cell, 16);
   assert.equal(around.map.around.rows.length, 3);
   assert.equal(around.map.around.rows[0].cells.length, 3);
+  assert.equal(around.map.around.rows[0].y, 176);
+  assert.deepEqual(around.map.around.rows.map((r) => r.cells), ['010', '101', '010']);
 });
 
 test('缺失/过期/会话不匹配的 toolbench 都给警告而不是抛错', () => {
@@ -171,6 +183,8 @@ test('缺失/过期/会话不匹配的 toolbench 都给警告而不是抛错', (
   const noKills = buildToolbenchView({ state: SAMPLE_STATE, toolbench: { ...SAMPLE_TB, kills: undefined }, section: 'kills', now: NOW });
   assert.equal(noKills.kills.total, 0);
   assert.ok(noKills.warnings.length >= 0);
+  const badKillsSum = buildToolbenchView({ state: SAMPLE_STATE, toolbench: { ...SAMPLE_TB, kills: { ...SAMPLE_TB.kills, total: 99 } }, section: 'kills', now: NOW });
+  assert.equal(badKillsSum.kills.sumMatches, false);
 });
 
 test('参数校验与读取器', () => {
@@ -180,4 +194,138 @@ test('参数校验与读取器', () => {
   assert.equal(badAround.map.around.error, 'BAD_AROUND');
   const noDir = createToolbenchReader({}).read({});
   assert.equal(noDir.error, 'NO_BRIDGE_DIR');
+});
+
+test('新鲜度：ageMs/tickGap 边界、schema 与缺 real 的提示', () => {
+  const atDeadline = view('overview', { now: NOW + 5000 });
+  assert.equal(atDeadline.ageMs, 10000);
+  assert.equal(atDeadline.fresh, true, '恰好 ageMs=10000 还没过期');
+
+  const zero = view('overview', { now: NOW - 6000 });
+  assert.equal(zero.ageMs, 0, '本机时钟稍慢时不产生负 ageMs');
+  assert.equal(zero.fresh, true);
+
+  const tickLag = buildToolbenchView({ state: { ...SAMPLE_STATE, tick: 3401 }, toolbench: SAMPLE_TB, section: 'overview', now: NOW });
+  assert.equal(tickLag.tickGap, 2501);
+  assert.equal(tickLag.fresh, false);
+  assert.match(tickLag.warnings.join(' '), /不够新鲜/);
+
+  const schema = buildToolbenchView({ state: SAMPLE_STATE, toolbench: { ...SAMPLE_TB, schema: 2 }, section: 'env', now: NOW });
+  assert.equal(schema.fresh, true);
+  assert.match(schema.warnings.join(' '), /schema=2.*期望的 1/);
+
+  const { real, ...withoutReal } = SAMPLE_TB;
+  const noAge = buildToolbenchView({ state: SAMPLE_STATE, toolbench: withoutReal, section: 'location', now: NOW });
+  assert.equal(noAge.ageMs, null);
+  assert.equal(noAge.fresh, true, '仍有 tick 与会话可核对');
+  assert.match(noAge.warnings.join(' '), /缺少有效的 real 时间戳/);
+});
+
+test('hasAccessory：12类读数齐全，组合件与背包计算取并集', () => {
+  const all = view('info', {
+    toolbench: {
+      ...SAMPLE_TB,
+      inventory: [],
+      info: { ...SAMPLE_TB.info, accessories: { have: INFO_CLASSES.slice(), combined: ['CellPhone'] } },
+    },
+  });
+  assert.deepEqual(Object.keys(all.info.readings).sort(), [...INFO_CLASSES].sort(), '读数键与12类配饰完全对应');
+  for (const c of INFO_CLASSES) {
+    assert.equal(all.info.readings[c].hasAccessory, true, `${c} 应具备 hasAccessory=true`);
+  }
+  assert.deepEqual(all.info.accessories.combined, ['CellPhone']);
+
+  const fromInventory = buildToolbenchView({
+    state: SAMPLE_STATE,
+    toolbench: { ...SAMPLE_TB, inventory: [{ slot: 1, item: 'GPS', stack: 1 }, { slot: 2, item: 'GoblinTech', stack: 1 }], info: { ...SAMPLE_TB.info, accessories: undefined } },
+    section: 'info', now: NOW,
+  });
+  assert.equal(fromInventory.info.readings.compass.hasAccessory, true);
+  assert.equal(fromInventory.info.readings.depth.hasAccessory, true);
+  assert.equal(fromInventory.info.readings.stopwatch.hasAccessory, true);
+  assert.equal(fromInventory.info.readings.dps.hasAccessory, true);
+  assert.equal(fromInventory.info.readings.radar.hasAccessory, false);
+  assert.deepEqual(fromInventory.info.accessories.combined, ['GPS', 'GoblinTech']);
+});
+
+test('tools：携带工具分类、复合工具进多组、去重与仅 state 兜底', () => {
+  const carried = [
+    { slot: 1, item: 'CopperPickaxe', kinds: ['pick'], pick: 35, axe: 0, hammer: 0, damage: 5, useTime: 15 },
+    { slot: 2, item: 'CopperPickaxe', kinds: ['pick'], pick: 35, axe: 0, hammer: 0, damage: 5, useTime: 15 },
+    { slot: 3, item: 'CopperAxe', kinds: ['axe'], pick: 0, axe: 35, hammer: 0 },
+    { slot: 4, item: 'WoodenHammer', kinds: ['hammer'], pick: 0, axe: 0, hammer: 25 },
+    { slot: 5, item: 'Picksaw', kinds: ['pick', 'axe'], pick: 110, axe: 110, hammer: 0 },
+    { slot: 6, item: 'MythrilDrill', kinds: ['pick'], pick: 60, axe: 0, hammer: 0 },
+    { slot: 7, item: 'Chainsaw', kinds: ['axe'], pick: 0, axe: 70, hammer: 0 },
+    { slot: 8, item: 'PaintRoller', kinds: ['builder'], pick: 0, axe: 0, hammer: 0 },
+  ];
+  const tools = view('tools', { toolbench: { ...SAMPLE_TB, tools: { current: carried[0], carried } } }).tools;
+  assert.deepEqual(tools.summary.pick, ['CopperPickaxe', 'Picksaw', 'MythrilDrill']);
+  assert.deepEqual(tools.summary.axe, ['CopperAxe', 'Picksaw', 'Chainsaw']);
+  assert.deepEqual(tools.summary.hammer, ['WoodenHammer']);
+  assert.deepEqual(tools.summary.other, ['PaintRoller']);
+  assert.equal(tools.carried.length, 8);
+
+  const fallback = buildToolbenchView({ state: SAMPLE_STATE, toolbench: null, section: 'tools', now: NOW });
+  assert.equal(fallback.tools.source, 'state.json(fallback)');
+  assert.equal(fallback.tools.current.item, 'CopperPickaxe');
+  assert.deepEqual(fallback.tools.carried.map((x) => x.item), ['CopperPickaxe']);
+  assert.deepEqual(fallback.tools.summary.pick, ['CopperPickaxe'], '兜底时也把当前手持归到 summary');
+  assert.match(fallback.tools.note, /只含当前手持物/);
+});
+
+test('storage query：箱子与随身仓库都能定位，找不到时为空', () => {
+  const bank = view('storage', { query: 'coppercoin' });
+  assert.deepEqual(bank.storage.matches.map((x) => x.where), ['piggy']);
+  assert.equal(bank.storage.matches[0].stack, 40);
+  assert.equal(bank.storage.totals.CopperCoin, 40);
+  assert.equal(bank.storage.chests.length, 0);
+
+  const both = buildToolbenchView({
+    state: SAMPLE_STATE,
+    toolbench: { ...SAMPLE_TB, storage: { ...SAMPLE_TB.storage, banks: { ...SAMPLE_TB.storage.banks, safe: [['Wood', 7]] } } },
+    section: 'storage', query: 'WOOD', now: NOW,
+  });
+  assert.deepEqual(both.storage.matches.map((x) => x.where), ['chest@98,198', 'safe']);
+  assert.equal(both.storage.totals.Wood, 37);
+  const none = view('storage', { query: 'NotARealItemName' });
+  assert.deepEqual(none.storage.matches, []);
+});
+
+test('map.around：越界用?、半径上限与细格缺失提示', () => {
+  const huge = view('map', { around: { x: 100, y: 200, radius: 100000 } });
+  assert.ok(huge.map.around.rows.length <= 8);
+  assert.equal(huge.map.around.rows.length, 8);
+  assert.ok(huge.map.around.rows.every((r) => r.cells.length === 33), '半径封顶16格，越界部分用?补齐');
+  assert.ok(huge.map.around.rows.some((r) => r.cells.includes('?')));
+
+  const clipped = buildToolbenchView({ state: SAMPLE_STATE, toolbench: SAMPLE_TB, section: 'map', now: NOW, around: { x: 70, y: 135, radius: 1 } });
+  assert.ok(clipped.map.around.rows.some((r) => r.cells.includes('?')));
+  const outside = view('map', { around: { x: 0, y: 0, radius: 1 } });
+  assert.equal(outside.map.around.available, false);
+  assert.match(outside.map.around.note, /不在模组当前细格缓存范围内/);
+
+  const noFine = view('map', { around: { x: 100, y: 200, radius: 2 }, toolbench: { ...SAMPLE_TB, map: { ...SAMPLE_TB.map, fine: undefined } } });
+  assert.equal(noFine.map.around.available, false);
+  assert.match(noFine.map.around.note, /还没写细格/);
+  const noMap = buildToolbenchView({ state: SAMPLE_STATE, toolbench: { ...SAMPLE_TB, map: undefined }, section: 'map', now: NOW });
+  assert.equal(noMap.map.available, false);
+  assert.match(noMap.map.note, /没有 map/);
+});
+
+test('读取器：临时桥接目录缺文件/有效BOM快照', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbench-reader-'));
+  try {
+    const reader = createToolbenchReader({ dir, now: () => NOW });
+    const absent = reader.read({ section: 'overview' });
+    assert.equal(absent.error, 'BRIDGE_NOT_RUNNING');
+    fs.writeFileSync(path.join(dir, 'state.json'), '\uFEFF' + JSON.stringify(SAMPLE_STATE), 'utf8');
+    fs.writeFileSync(path.join(dir, 'toolbench.json'), '\uFEFF' + JSON.stringify(SAMPLE_TB), 'utf8');
+    const ok = reader.read({ section: 'tools' });
+    assert.equal(ok.fresh, true);
+    assert.equal(ok.tools.current.item, 'CopperPickaxe');
+    assert.equal(ok.ageMs, 5000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
