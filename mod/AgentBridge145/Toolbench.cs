@@ -21,6 +21,7 @@ public partial class Bridge
 	// ---------- 世界持久化：日出计数、击杀、死亡 ----------
 	int _dayNum = 1;
 	bool _wasDay, _wasDead;
+	string _lastWeather = "", _lastEvent = "";
 	int _deathsTotal, _deathsToday, _sessionKills;
 	readonly Dictionary<int, int> _killsTotal = new();
 	readonly Dictionary<int, int> _killsToday = new();
@@ -91,6 +92,7 @@ public partial class Bridge
 	{
 		_wasDay = Main.dayTime;
 		_wasDead = false;
+		_lastWeather = ""; _lastEvent = "";
 		_sessionKills = 0;
 		_lastKillType = -1;
 		_chestSnaps.Clear();
@@ -119,6 +121,7 @@ public partial class Bridge
 		b._killsToday[t] = today + 1;
 		b._sessionKills++;
 		b._lastKillType = t;
+		try { b.Emit("killed", "{\"netId\":" + t + ",\"type\":" + J(NPCID.Search.GetName(t)) + "}"); } catch { }
 	}
 
 	public static void RecordDamage(Player player, int damage)
@@ -142,10 +145,17 @@ public partial class Bridge
 			_dayNum++;
 			_killsToday.Clear();
 			_deathsToday = 0;
+			Emit("day", "{\"dayNum\":" + _dayNum + "}");
 		}
+		else if (_wasDay && !day) Emit("dusk", "{\"dayNum\":" + _dayNum + "}");
 		_wasDay = day;
-		if (p.dead && !_wasDead) { _deathsTotal++; _deathsToday++; }
+		if (p.dead && !_wasDead) { _deathsTotal++; _deathsToday++; Emit("died"); }
 		_wasDead = p.dead;
+		try {
+			string w = WeatherName(p), ev = EventName();
+			if (w != _lastWeather) { _lastWeather = w; Emit("weather", "{\"weather\":" + J(w) + "}"); }
+			if (ev != _lastEvent) { _lastEvent = ev; Emit("event", "{\"event\":" + J(ev) + "}"); }
+		} catch { }
 		if (_t % 30 == 0) ScanNearbyChests(p);
 		SweepMap();
 	}

@@ -1,6 +1,6 @@
 {
   "name": "dsh-terraria",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DSH MCP bundle for the Terraria AgentBridge mod: read game state, run short player-level action plans, keep a notebook/diary/toolbench, and pause safely when control is lost.",
   "type": "module",
   "license": "MIT",

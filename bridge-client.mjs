@@ -72,6 +72,56 @@ export function validateOps(ops) {
   });
 }
 
+// 发送前本地预检：把结构性错误挡在往返之前（世界边界、暂停/学习/死亡状态）。
+// 背包快照最多滞后 30 tick，所以物品缺失只作 warning，不作硬错误。
+export function preflightOps(ops, state) {
+  const errors = [];
+  const warnings = [];
+  const tiles = Array.isArray(state?.world?.tiles) && state.world.tiles.length === 2 ? state.world.tiles : null;
+  const invKnown = Array.isArray(state?.p?.inv);
+  const inv = new Set();
+  if (invKnown) for (const row of state.p.inv) if (Array.isArray(row) && typeof row[0] === 'string') inv.add(row[0].toLowerCase());
+  if (state?.paused) errors.push({ index: -1, op: '', code: 'GAME_PAUSED', message: `游戏处于安全暂停 (${state?.pauseReason || 'unknown'})` });
+  if (state?.mode === 'learning') errors.push({ index: -1, op: '', code: 'MODE_LEARNING', message: 'LEARNING 被动模式不接受动作' });
+  if (state?.p?.dead) errors.push({ index: -1, op: '', code: 'PLAYER_DEAD', message: '玩家已死亡' });
+  (Array.isArray(ops) ? ops : []).forEach((o, index) => {
+    if (tiles) {
+      if (Number.isInteger(o.x) && (o.x < 0 || o.x >= tiles[0])) {
+        errors.push({ index, op: o.op, code: 'OUT_OF_WORLD', message: `x=${o.x} 超出世界宽度 ${tiles[0]}（0–${tiles[0] - 1}）` });
+      }
+      if (Number.isInteger(o.y) && (o.y < 0 || o.y >= tiles[1])) {
+        errors.push({ index, op: o.op, code: 'OUT_OF_WORLD', message: `y=${o.y} 超出世界高度 ${tiles[1]}（0–${tiles[1] - 1}）` });
+      }
+    }
+    if (o.op === 'select' || o.op === 'place') {
+      if (invKnown && !inv.has(String(o.item).toLowerCase())) {
+        warnings.push({ index, op: o.op, code: 'ITEM_NOT_IN_SNAPSHOT', message: `背包快照里没有 ${o.item}（state.json 最多滞后 30 tick；若刚拾取可忽略）` });
+      }
+    }
+  });
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    checked: {
+      tiles: tiles ? tiles.slice() : null,
+      inventoryKnown: invKnown,
+      paused: state?.paused ?? null,
+      mode: state?.mode ?? null,
+      tick: state?.tick ?? null,
+    },
+  };
+}
+
+// 事件环只保留最近若干条：按游标取增量，并报告中间是否有事件被环形缓冲挤掉。
+export function eventsAfter(allEvents, sinceSeq) {
+  const events = Array.isArray(allEvents) ? allEvents : [];
+  if (!Number.isInteger(sinceSeq)) return { events, truncated: false };
+  const out = events.filter((e) => Number.isInteger(e?.seq) && e.seq > sinceSeq);
+  const first = events.length && Number.isInteger(events[0]?.seq) ? events[0].seq : null;
+  return { events: out, truncated: first !== null && first > sinceSeq + 1 };
+}
+
 export class BridgeClient {
   constructor(options = {}) {
     this.dir = options.dir || process.env.TERRARIA_AGENTBRIDGE_DIR
@@ -226,7 +276,7 @@ export class BridgeClient {
   }
 
   // ---------- public reads ----------
-  getStatus(includeInventory = false) {
+  getStatus(includeInventory = false, sinceEventSeq = null) {
     let hello = null, state = null, helloError = null;
     try { hello = this._readJson('hello.json'); } catch (e) { helloError = e.message; }
     try { state = this._readJson('state.json'); } catch (e) { helloError = helloError || e.message; }
@@ -241,6 +291,7 @@ export class BridgeClient {
     const heldObj = state?.held && typeof state.held === 'object' ? { ...state.held } : null;
     if (heldObj && heldObj.name === '' && typeof state?.p?.held === 'string') heldObj.name = state.p.held;
     if (heldObj && !Array.isArray(heldObj.kinds)) heldObj.kinds = heldObj.pick > 0 ? ['pick'] : [];
+    const evDelta = eventsAfter(state?.events, Number.isInteger(sinceEventSeq) ? sinceEventSeq : null);
     const view = {
       connected: fresh,
       gameInWorld: hello?.inWorld ?? null,
@@ -263,6 +314,9 @@ export class BridgeClient {
       tasks: Array.isArray(state?.tasks) ? state.tasks.slice(-8) : [],
       recentReceipts: Array.isArray(state?.receipts) ? state.receipts.slice(-8) : [],
       recentLog: Array.isArray(state?.log) ? state.log.slice(-8) : [],
+      eventSeq: Number.isInteger(state?.eventSeq) ? state.eventSeq : null,
+      events: evDelta.events,
+      eventsTruncated: evDelta.truncated,
     };
     Object.assign(view, this._dirCheck(hello));
     try {
@@ -288,7 +342,13 @@ export class BridgeClient {
     const task = (state.tasks || []).find((t) => t.id === taskId) || null;
     const receipts = (state.receipts || []).filter((r) => r.task_id === taskId);
     if (task && TERMINAL.has(task.state)) this._active.delete(taskId);
-    return { task, receipts, game: { tick: state.tick, paused: state.paused, pauseReason: state.pauseReason, mode: state.mode }, recentLog: (state.log || []).slice(-6) };
+    return {
+      task, receipts,
+      game: { tick: state.tick, paused: state.paused, pauseReason: state.pauseReason, mode: state.mode },
+      recentLog: (state.log || []).slice(-6),
+      eventSeq: Number.isInteger(state.eventSeq) ? state.eventSeq : null,
+      events: Array.isArray(state.events) ? state.events : [],
+    };
   }
 
   // ---------- writes ----------
@@ -336,15 +396,43 @@ export class BridgeClient {
    * Submit one bounded plan and wait for it. A lease is renewed while this call is alive.
    * On timeout the lease is released; the mod then pauses itself ("lease-expired") and stops the queue.
    */
-  async doTask({ title = 'DSH daily assistant task', ops, timeoutMs = 15000 } = {}) {
+  async doTask({ title = 'DSH daily assistant task', ops, timeoutMs = 15000, dryRun = false } = {}) {
     const cleanOps = validateOps(ops);
     if (typeof title !== 'string' || !title.trim() || title.length > 120 || /[\r\n]/.test(title)) throw new BridgeError('BAD_TITLE', 'title 必须是 1–120 字符的一行文字');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 200 || timeoutMs > 50000) throw new BridgeError('BAD_TIMEOUT', 'timeoutMs 必须是 200–50000 的整数');
     return this._exclusive(async () => {
       const hello = this._freshSession();
       const before = this._readJson('state.json') || {};
+      if (dryRun === true) {
+        const preflight = preflightOps(cleanOps, before);
+        const diaryReminder = this._diaryReminder();
+        return {
+          ok: preflight.ok,
+          dryRun: true,
+          wouldSend: preflight.ok,
+          title: title.trim(),
+          submitted: { ops: cleanOps.length },
+          preflight,
+          game: {
+            session: hello.session,
+            mode: before.mode ?? null,
+            paused: before.paused ?? null,
+            pauseReason: before.pauseReason || '',
+            tick: before.tick ?? null,
+            world: before.world || null,
+            player: before.p ? { dead: before.p.dead ?? null, hp: before.p.hp ?? null, x: before.p.x ?? null, y: before.p.y ?? null } : null,
+          },
+          ...(diaryReminder ? { diaryReminder } : {}),
+        };
+      }
       if (before.paused) throw new BridgeError('GAME_PAUSED', `游戏当前处于安全暂停 (${before.pauseReason || 'unknown'})；如确认要继续，先调用 terraria_control action=resume`, { pauseReason: before.pauseReason, mode: before.mode });
       if (before.mode === 'learning') throw new BridgeError('MODE_LEARNING', '当前是 LEARNING 被动模式，不接受动作');
+      const preflight = preflightOps(cleanOps, before);
+      if (!preflight.ok) {
+        throw new BridgeError('PRECHECK_FAILED', `发送前预检未通过：${preflight.errors.map((e) => `${e.code}: ${e.message}`).join('；')}`, { preflight });
+      }
+      const wallStart = this.now();
+      const sinceEventSeq = Number.isInteger(before.eventSeq) ? before.eventSeq : null;
       const taskId = 'dsh-' + randomUUID();
       const seq = this._nextSeq();
       this._active.add(taskId);
@@ -361,7 +449,8 @@ export class BridgeClient {
         if (st.task && TERMINAL.has(st.task.state)) {
           this._active.delete(taskId); this._stopLease();
           const diaryReminder = this._diaryReminder();
-          return { ok: st.task.state === 'done', timedOut: false, submitted: { seq, taskId, ops: cleanOps.length }, ...st, ...(diaryReminder ? { diaryReminder } : {}) };
+          const ev = eventsAfter(st.events, sinceEventSeq);
+          return { ok: st.task.state === 'done', timedOut: false, submitted: { seq, taskId, ops: cleanOps.length }, ...st, events: ev.events, eventsTruncated: ev.truncated, wallMs: Math.max(0, this.now() - wallStart), ...(diaryReminder ? { diaryReminder } : {}) };
         }
         if (this.now() >= deadline) { timedOut = true; break; }
         if (this.now() % 1000 < 130) {
@@ -377,10 +466,12 @@ export class BridgeClient {
         last = this.getTask(taskId);
       }
       if (last.task && TERMINAL.has(last.task.state)) this._active.delete(taskId);
+      const ev = eventsAfter(last.events, sinceEventSeq);
       return {
         ok: false, timedOut: true, submitted: { seq, taskId, ops: cleanOps.length },
         note: '等待时间用完，已释放租约；模组会在 ttl 到期后自动暂停并停止任务。用 terraria_control resume 恢复。',
-        ...last, ...(this._diaryReminder() ? { diaryReminder: this._diaryReminder() } : {}),
+        ...last, events: ev.events, eventsTruncated: ev.truncated, wallMs: Math.max(0, this.now() - wallStart),
+        ...(this._diaryReminder() ? { diaryReminder: this._diaryReminder() } : {}),
       };
     });
   }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -118,12 +119,14 @@ public partial class Bridge : ModSystem
 	{
 		public int seq; public string op = ""; public string status = ""; public string reason = ""; public int tick;
 		public string taskId = ""; public string evidence = "{}";
+		public string risk = ""; public int elapsedTicks = -1; public long elapsedMs = -1;
 	}
 
 	class TaskState
 	{
 		public string id = "", title = "", state = "queued", reason = "", mode = "", lastOp = "", lastResult = "", lastReason = "";
 		public int seq, total, completed, ok, failed, stopped, startedTick = -1, endedTick = -1;
+		public long wallStartMs = 0, wallMs = -1;
 	}
 
 	class Snap
@@ -145,6 +148,8 @@ public partial class Bridge : ModSystem
 	string _proofKind = "";
 	int _proofX, _proofY;
 	bool _proofHad;
+	int _opStartTick = -1;
+	Stopwatch _opSw;
 	string _leaseId = "";
 	long _leaseTtlMs = 5000, _leaseUntilMs, _lastHeartbeatCounter = -1;
 	string _lastHeartbeatRaw = "";
@@ -163,6 +168,19 @@ public partial class Bridge : ModSystem
 	static readonly HashSet<string> DevOps = new() { "tp","god","smite","scoop","spawn","invasion","lootnear","chestitems","save","exit","hover","digdown","dig","probe","bridge","buffself","placewall","nav" };
 
 	public static Bridge Instance;
+
+	// ---------- 增量事件流（持续感知：事件只追加，控制器按游标取增量） ----------
+	class Ev { public int seq, tick; public string type = "", data = ""; }
+	const int EventsMax = 80;
+	readonly List<Ev> _events = new();
+	int _eventSeq;
+	int _lastHp = -1;
+
+	void Emit(string type, string data = "")
+	{
+		_events.Add(new Ev { seq = ++_eventSeq, tick = _t, type = type, data = data ?? "" });
+		while (_events.Count > EventsMax) _events.RemoveAt(0);
+	}
 
 	public override void Load()
 	{
@@ -201,6 +219,11 @@ public partial class Bridge : ModSystem
 		if (AgentBridgeMod.KeyPause != null && AgentBridgeMod.KeyPause.JustPressed) TogglePause();
 		if (AgentBridgeMod.KeyMode != null && AgentBridgeMod.KeyMode.JustPressed) ToggleModeRequest();
 		_t++;
+		try {
+			if (_lastHp >= 0 && p.statLife < _lastHp && !p.dead)
+				Emit("damaged", "{\"hp\":" + p.statLife + ",\"hpMax\":" + p.statLifeMax2 + ",\"delta\":" + (p.statLife - _lastHp) + "}");
+			_lastHp = p.statLife;
+		} catch { }
 		try { ToolbenchTick(p); } catch { }
 		if (_t % 30 == 0) WriteHello(true);
 		if (p.dead && !_paused) Pause("dead");
@@ -322,6 +345,8 @@ public partial class Bridge : ModSystem
 		StopAll("world-load");
 		_mode = 0; _dev = false; _learning = false; _ready = true; ClearTransient();
 		try { ResetToolbenchRuntime(); } catch { }
+		_lastHp = -1;
+		try { _events.Clear(); Emit("world", "{\"name\":" + J(Main.worldName) + "}"); } catch { }
 		_failStreak = 0;
 		_leaseActive = false; _leaseRequired = false; _leaseId = ""; _leaseUntilMs = 0;
 		try { WriteHello(true); } catch { }
@@ -511,6 +536,9 @@ public partial class Bridge : ModSystem
 		_path = null; _pi = 0; _stuckT = 0;
 		var cur = _cur;
 		_cur = null;
+		int opTicks = _opStartTick >= 0 ? Math.Max(0, _t - _opStartTick) : -1;
+		long opMs = _opSw != null ? _opSw.ElapsedMilliseconds : -1;
+		_opStartTick = -1; _opSw = null;
 		// A completed/cancelled assisted walk must release direction immediately;
 		// otherwise the remaining hold window carries the player past the target.
 		_walkUntil = 0; _walkDir = 0;
@@ -540,7 +568,8 @@ public partial class Bridge : ModSystem
 			if (st == "success") _failStreak = 0;
 			else if (st != "rejected") _failStreak++;
 			string ev = BuildEvidence(cur, _pre, post);
-			Receipt2(cur, st, why, ev);
+			Receipt2(cur, st, why, ev, opTicks, opMs);
+			if (st != "success") Emit("op", "{\"op\":" + J(cur.op) + ",\"status\":" + J(st) + ",\"reason\":" + J(why) + "}");
 			Log("done " + cur.op + " (" + why + ")");
 			Audit(cur.op, "{\"seq\":" + cur.seq + ",\"task_id\":" + J(cur.taskId) + "}", st);
 			if (_failStreak >= 3) Pause("fail-streak-3");
@@ -557,10 +586,21 @@ public partial class Bridge : ModSystem
 		if (_cur == null) {
 			if (_q.Count == 0) return;
 			_cur = _q.Dequeue();
+			// 执行前第二道确定性检查：排队时的结论不算数，状态已变或风险不明的一律拒绝。
+			if (!Precheck(_cur, out string pw)) {
+				var bad = _cur; _cur = null;
+				Receipt2(bad, "rejected", pw);
+				Audit("precheck", "{\"op\":" + J(bad.op) + ",\"seq\":" + bad.seq + ",\"task_id\":" + J(bad.taskId) + "}", "rejected");
+				Log("precheck rejected " + bad.op + " (" + pw + ")");
+				Emit("op", "{\"op\":" + J(bad.op) + ",\"status\":\"rejected\",\"reason\":" + J(pw) + "}");
+				return;
+			}
+			_opStartTick = _t;
+			_opSw = Stopwatch.StartNew();
 			_proofKind = ""; _proofX = _proofY = 0; _proofHad = false;
 			var tk = _tasks.FirstOrDefault(x => x.id == _cur.taskId);
 			if (tk != null) {
-				if (tk.state == "queued") { tk.state = "active"; tk.startedTick = _t; }
+				if (tk.state == "queued") { tk.state = "active"; tk.startedTick = _t; tk.wallStartMs = Environment.TickCount64; }
 				tk.lastOp = _cur.op;
 			}
 			_cyc = 0; _cd = 0; _stuck = 0; _mineTry = 0;
@@ -653,9 +693,9 @@ public partial class Bridge : ModSystem
 		}
 	}
 
-	void Receipt2(Cmd c, string status, string reason, string evidence = "{}")
+	void Receipt2(Cmd c, string status, string reason, string evidence = "{}", int elapsedTicks = -1, long elapsedMs = -1)
 	{
-		_receipts.Add(new Receipt { seq = c.seq, op = c.op, status = status, reason = reason, tick = _t, taskId = c.taskId, evidence = string.IsNullOrEmpty(evidence) ? "{}" : evidence });
+		_receipts.Add(new Receipt { seq = c.seq, op = c.op, status = status, reason = reason, tick = _t, taskId = c.taskId, evidence = string.IsNullOrEmpty(evidence) ? "{}" : evidence, risk = RiskName(c.op), elapsedTicks = elapsedTicks, elapsedMs = elapsedMs });
 		if (c.op != "packet" && c.taskId.Length > 0) UpdateTask(c, status, reason);
 		if (_receipts.Count > 200 && !_paused) Pause("receipt-backlog");
 	}
@@ -671,9 +711,11 @@ public partial class Bridge : ModSystem
 		else t.failed++;
 		if (t.completed >= t.total) {
 			t.endedTick = _t;
+			t.wallMs = t.wallStartMs > 0 ? Math.Max(0, Environment.TickCount64 - t.wallStartMs) : 0;
 			if (t.stopped > 0) { t.state = "stopped"; t.reason = reason; }
 			else if (t.failed > 0) { t.state = "failed"; t.reason = reason; }
 			else { t.state = "done"; t.reason = ""; }
+			Emit("task", "{\"id\":" + J(t.id) + ",\"state\":" + J(t.state) + "}");
 		}
 	}
 
@@ -747,7 +789,9 @@ public partial class Bridge : ModSystem
 	{
 		Snap before = active ? _pre : null;
 		var after = CaptureSnap();
-		_receipts.Add(new Receipt { seq = c.seq, op = c.op, status = "stopped", reason = reason, tick = _t, taskId = c.taskId, evidence = BuildEvidence(c, before, after) });
+		int opTicks = active && _opStartTick >= 0 ? Math.Max(0, _t - _opStartTick) : -1;
+		long opMs = active && _opSw != null ? _opSw.ElapsedMilliseconds : -1;
+		_receipts.Add(new Receipt { seq = c.seq, op = c.op, status = "stopped", reason = reason, tick = _t, taskId = c.taskId, evidence = BuildEvidence(c, before, after), risk = RiskName(c.op), elapsedTicks = opTicks, elapsedMs = opMs });
 		UpdateTask(c, "stopped", reason);
 		Audit(c.op, "{\"seq\":" + c.seq + ",\"task_id\":" + J(c.taskId) + "}", "stopped");
 		Log("stopped " + c.op + " (" + reason + ")");
@@ -765,6 +809,7 @@ public partial class Bridge : ModSystem
 			StopOne(c0, reason, false);
 		}
 		_pre = null; _proofKind = "";
+		_opStartTick = -1; _opSw = null;
 		if (any) { ClearTransient(); _status = _paused ? "paused:" + _pauseReason : "idle"; }
 	}
 
@@ -785,11 +830,46 @@ public partial class Bridge : ModSystem
 		return true;
 	}
 
+	static string RiskName(string op)
+	{
+		switch (op) {
+			case "wait": case "observe": case "say": case "select": case "walk": case "jump": case "climb":
+			case "goto": case "pickup": case "heal": case "info": case "iteminfo": case "recipes": case "probe":
+				return "low";
+			case "mine": case "place": case "placewall": case "attack": case "craft": case "use": case "hold":
+			case "equip": case "drop": case "find": case "scan": case "nav": case "buff": case "bridge":
+				return "medium";
+			case "tp": case "god": case "smite": case "scoop": case "spawn": case "invasion": case "lootnear":
+			case "chestitems": case "save": case "exit": case "hover": case "digdown": case "dig": case "buffself":
+				return "high";
+			case "pause": case "stop": case "clear": case "resume":
+				return "control";
+			default:
+				return "";
+		}
+	}
+
+	// 第二道确定性检查：未知风险 / 审计坏 / 暂停 / 权限不满足 / 坐标越界，缺省拒绝。
+	bool Precheck(Cmd c, out string why)
+	{
+		why = "";
+		string risk = RiskName(c.op);
+		if (risk.Length == 0) { why = "unknown risk"; return false; }
+		if (_auditBroken) { why = "audit-broken"; return false; }
+		if (_paused) { why = "paused:" + _pauseReason; return false; }
+		if (!Allowed(c, out why)) return false;
+		if (risk == "high" && !_dev) { why = "risk-high requires dev"; return false; }
+		bool coordOp = c.op == "mine" || c.op == "place" || c.op == "placewall" || c.op == "tp"
+			|| c.op == "dig" || c.op == "scoop" || c.op == "bridge";
+		if (coordOp && !WorldGen.InWorld(c.x, c.y, 2)) { why = "risk-" + risk + ": coordinates outside world"; return false; }
+		return true;
+	}
+
 	void TogglePause()
 	{
 		if (_paused) {
 			if (_receipts.Count > 200) { int drop = _receipts.Count - 50; _receipts.RemoveRange(0, drop); Audit("trim-receipts", "{\"dropped\":" + drop + "}", "ok"); }
-			_paused = false; _pauseReason = ""; _q.Clear(); Audit("unpause", "{}", "ok"); Main.NewText("[bridge] AI resumed (PLAY keeps current mode)", Color.LightGreen); }
+			_paused = false; _pauseReason = ""; _q.Clear(); Audit("unpause", "{}", "ok"); Emit("resumed"); Main.NewText("[bridge] AI resumed (PLAY keeps current mode)", Color.LightGreen); }
 		else Pause("manual");
 	}
 
@@ -801,6 +881,7 @@ public partial class Bridge : ModSystem
 		StopAll(reason);
 		_status = "paused:" + reason; ClearTransient();
 		Audit("pause", "{\"reason\":\"" + reason + "\"}", "ok");
+		Emit("paused", "{\"reason\":" + J(reason) + "}");
 		if (!wasPaused) Main.NewText("[bridge] AI paused: " + reason, Color.OrangeRed);
 	}
 
@@ -843,6 +924,7 @@ public partial class Bridge : ModSystem
 		_q.Clear(); _cur = null; _failStreak = 0;
 		ClearTransient();
 		Audit("mode", "{\"to\":\"" + ModeName + "\"}", "ok");
+		Emit("mode", "{\"to\":" + J(ModeName) + "}");
 		Main.NewText("[bridge] mode = " + ModeName, _dev ? Color.OrangeRed : Color.LightGreen);
 	}
 
@@ -1862,6 +1944,16 @@ public partial class Bridge : ModSystem
 		sb.Append(",\"pauseReason\":").Append(J(_pauseReason));
 		sb.Append(",\"session\":").Append(J(_session));
 		sb.Append(",\"failStreak\":").Append(_failStreak);
+		sb.Append(",\"eventSeq\":").Append(_eventSeq).Append(",\"events\":[");
+		for (int i = 0; i < _events.Count; i++) {
+			if (i > 0) sb.Append(',');
+			var e = _events[i];
+			sb.Append("{\"seq\":").Append(e.seq).Append(",\"tick\":").Append(e.tick)
+				.Append(",\"type\":").Append(J(e.type));
+			if (!string.IsNullOrEmpty(e.data)) sb.Append(',').Append(e.data);
+			sb.Append('}');
+		}
+		sb.Append(']');
 		sb.Append(",\"world\":{\"id\":").Append(J(WorldId()));
 		sb.Append(",\"name\":").Append(J(Main.worldName));
 		sb.Append(",\"day\":").Append(Main.dayTime ? "true" : "false");
@@ -1914,6 +2006,8 @@ public partial class Bridge : ModSystem
 			sb.Append("{\"seq\":").Append(rc.seq).Append(",\"op\":").Append(J(rc.op)).Append(",\"status\":").Append(J(rc.status))
 			  .Append(",\"reason\":").Append(J(rc.reason)).Append(",\"tick\":").Append(rc.tick)
 			  .Append(",\"task_id\":").Append(J(rc.taskId))
+			  .Append(",\"risk\":").Append(J(rc.risk))
+			  .Append(",\"elapsedMs\":").Append(rc.elapsedMs).Append(",\"elapsedTicks\":").Append(rc.elapsedTicks)
 			  .Append(",\"evidence\":").Append(string.IsNullOrEmpty(rc.evidence) ? "{}" : rc.evidence).Append('}');
 		}
 		sb.Append("],\"tasks\":[");
@@ -1927,7 +2021,8 @@ public partial class Bridge : ModSystem
 			  .Append(",\"ok\":").Append(tk.ok).Append(",\"failed\":").Append(tk.failed).Append(",\"stopped\":").Append(tk.stopped)
 			  .Append(",\"lastOp\":").Append(J(tk.lastOp)).Append(",\"lastResult\":").Append(J(tk.lastResult))
 			  .Append(",\"lastReason\":").Append(J(tk.lastReason))
-			  .Append(",\"startedTick\":").Append(tk.startedTick).Append(",\"endedTick\":").Append(tk.endedTick).Append('}');
+			  .Append(",\"startedTick\":").Append(tk.startedTick).Append(",\"endedTick\":").Append(tk.endedTick)
+			  .Append(",\"wallMs\":").Append(tk.wallMs).Append('}');
 		}
 		long rem = _leaseActive ? Math.Max(0, _leaseUntilMs - Environment.TickCount64) : 0;
 		sb.Append("],\"lease\":{\"required\":").Append(_leaseRequired ? "true" : "false")

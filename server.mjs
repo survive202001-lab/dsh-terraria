@@ -6,11 +6,14 @@ import { NOTEBOOK_KINDS, NOTEBOOK_STATUSES } from './notebook.mjs';
 import { TOOLBENCH_SECTIONS } from './toolbench.mjs';
 
 const client = new BridgeClient();
-const SERVER = { name: 'terraria-bridge', version: '0.2.0' };
+const SERVER = { name: 'terraria-bridge', version: '0.2.2' };
 
 const STATUS_SCHEMA = {
   type: 'object',
-  properties: { includeInventory: { type: 'boolean', description: '设为 true 才返回背包物品列表（可能较长）' } },
+  properties: {
+    includeInventory: { type: 'boolean', description: '设为 true 才返回背包物品列表（可能较长）' },
+    sinceEventSeq: { type: 'integer', minimum: 0, description: '上次看到的 eventSeq；给出后只返回比它新的事件（增量感知）。不给出则返回事件环里的全部最近事件。' },
+  },
   additionalProperties: false,
 };
 
@@ -19,9 +22,9 @@ const ACTIONS = ['wait', 'walk', 'jump', 'climb', 'goto', 'mine', 'attack', 'sel
 const TOOLS = [
   {
     name: 'terraria_status',
-    description: '只读查看 AgentBridge 桥接的泰拉瑞亚游戏：是否在运行中的单人世界、会话、暂停原因/模式、角色位置/血量/魔力/手持物（含工具 kinds pick/axe/hammer）、附近 NPC 与掉落物、最近任务回执与日志；另附 env（Terraria/tModLoader/模组/协议版本）、notebook（手记三态计数）、diary（今日日记是否已写、游戏钟点、距天黑、是否 overdue 与提醒语）。先调用它确认状态，再提交动作。connected=false 或 paused=true 表示当前不能动作；不要绕过安全暂停。日记提醒只是提醒，不拦任何动作。',
+    description: '只读查看 AgentBridge 桥接的泰拉瑞亚游戏：是否在运行中的单人世界、会话、暂停原因/模式、角色位置/血量/魔力/手持物（含工具 kinds pick/axe/hammer）、附近 NPC 与掉落物、最近任务回执与日志；另附 env（Terraria/tModLoader/模组/协议版本）、notebook（手记三态计数）、diary（今日日记是否已写、游戏钟点、距天黑、是否 overdue 与提醒语），以及事件环 eventSeq/events（最近 80 条事件：damaged/op/task/world/paused/resumed/mode/killed/day/dusk/died/weather/event；带 sinceEventSeq 时只返回新增事件，eventsTruncated=true 表示你漏看了被挤掉的事件）。先调用它确认状态，再提交动作。connected=false 或 paused=true 表示当前不能动作；不要绕过安全暂停。日记提醒只是提醒，不拦任何动作。',
     inputSchema: STATUS_SCHEMA,
-    run: async ({ includeInventory }) => client.getStatus(includeInventory === true),
+    run: async ({ includeInventory, sinceEventSeq }) => client.getStatus(includeInventory === true, Number.isInteger(sinceEventSeq) ? sinceEventSeq : null),
   },
   {
     name: 'terraria_control',
@@ -36,7 +39,7 @@ const TOOLS = [
   },
   {
     name: 'terraria_do',
-    description: '让 AgentBridge 在泰拉瑞亚单人世界里执行一小段玩家级动作，并阻塞等待结果（默认 15 秒，最多 50 秒；超时会释放租约并让模组安全暂停）。先 terraria_status 确认 connected=true 且未暂停；失败或暂停先读原因。ops 是有序动作数组（1–24 条），可用动作：wait{ms 15–60000} 原地等待；walk{x, ms?} / goto{x, ms?} 向目标世界方块 x 坐标水平移动（ms 毫秒预算，默认 walk 3000/goto 6000）；jump{ms} 起跳（15–1000ms）；climb{ms} 纯向上攀爬附近绳梯（15–5000ms，回执后持续按住到时限，需用状态或后续 wait 核对实际位移）；mine{x,y} 尝试挖掉该单个方块；attack{ms?, range?, count?} 用当前手持物攻击附近可见敌人（range 方块，默认40；count 可选，保持距离 *16px）；select{item} 从背包选到手中；heal{count} count 为 1–100 的血量百分比阈值，低于阈值尝试使用背包里的治疗物品；pickup{range?, ms?} 靠近并拾取最近掉落物；place{item,x,y,count?} 尝试放置方块（非 DEV 下依赖真实手持与瞄准，可能超时）；craft{item,count?} 按已满足的配方制作；say{item} 在游戏聊天栏显示这段文字。x/y 是整数世界方块坐标（与 state.p.x/y 同单位），item 是泰拉瑞亚内部英文 ItemID（如 Wood、Torch、CopperPickaxe）或 say 的文字；不支持 tp/god/spawn 等开发者/作弊动作。只做小步骤，逐项读回执 status+reason+evidence.checks，不要仅凭任务 state=done 就断言动作达到预期。',
+    description: '让 AgentBridge 在泰拉瑞亚单人世界里执行一小段玩家级动作，并阻塞等待结果（默认 15 秒，最多 50 秒；超时会释放租约并让模组安全暂停）。先 terraria_status 确认 connected=true 且未暂停；失败或暂停先读原因。发送前控制器会做本地结构预检（世界边界、暂停/学习/死亡、背包快照警告）；dryRun:true 只做预检并返回游戏快照，不写任何文件、不提交动作。ops 是有序动作数组（1–24 条），可用动作：wait{ms 15–60000} 原地等待；walk{x, ms?} / goto{x, ms?} 向目标世界方块 x 坐标水平移动（ms 毫秒预算，默认 walk 3000/goto 6000）；jump{ms} 起跳（15–1000ms）；climb{ms} 纯向上攀爬附近绳梯（15–5000ms，回执后持续按住到时限，需用状态或后续 wait 核对实际位移）；mine{x,y} 尝试挖掉该单个方块；attack{ms?, range?, count?} 用当前手持物攻击附近可见敌人（range 方块，默认40；count 可选，保持距离 *16px）；select{item} 从背包选到手中；heal{count} count 为 1–100 的血量百分比阈值，低于阈值尝试使用背包里的治疗物品；pickup{range?, ms?} 靠近并拾取最近掉落物；place{item,x,y,count?} 尝试放置方块（非 DEV 下依赖真实手持与瞄准，可能超时）；craft{item,count?} 按已满足的配方制作；say{item} 在游戏聊天栏显示这段文字。x/y 是整数世界方块坐标（与 state.p.x/y 同单位），item 是泰拉瑞亚内部英文 ItemID（如 Wood、Torch、CopperPickaxe）或 say 的文字；不支持 tp/god/spawn 等开发者/作弊动作。只做小步骤，逐项读回执 status+reason+evidence.checks，不要仅凭任务 state=done 就断言动作达到预期；回执带 risk/elapsedMs/elapsedTicks、任务带 wallMs；返回里的 events/eventsTruncated 是本次任务期间的新事件（damaged/killed/op/task 等）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -56,6 +59,7 @@ const TOOLS = [
           },
         },
         timeoutMs: { type: 'integer', minimum: 200, maximum: 50000, description: '本次工具调用的等待预算；到时自动释放租约并安全暂停' },
+        dryRun: { type: 'boolean', description: 'true 时只做本地预检并返回当前游戏快照，不提交任何动作、不占用租约' },
       },
       required: ['ops'],
       additionalProperties: false,
@@ -64,7 +68,7 @@ const TOOLS = [
   },
   {
     name: 'terraria_task',
-    description: '只读查询某次 terraria_do 返回的 task_id 的任务状态、每个动作的回执（含 evidence 证据）和近期日志。不会提交或续租任务；正常 terraria_do 返回时任务已到终态，超时后模组会安全暂停。',
+    description: '只读查询某次 terraria_do 返回的 task_id 的任务状态、每个动作的回执（含 evidence 证据、risk 风险分级、elapsedMs/elapsedTicks 耗时）、任务 wallMs 和近期日志，以及当前事件环 eventSeq/events。不会提交或续租任务；正常 terraria_do 返回时任务已到终态，超时后模组会安全暂停。',
     inputSchema: {
       type: 'object',
       properties: { task_id: { type: 'string', minLength: 1, maxLength: 120 } },
@@ -171,7 +175,7 @@ async function handle(msg) {
           protocolVersion: typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '2024-11-05',
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER,
-          instructions: '泰拉瑞亚日常辅助（AgentBridge 模组）。先 terraria_status 确认 connected 且未暂停（顺便看 env 版本、notebook 计数、diary 提醒）；用 terraria_do 提交小步动作；遇到 paused/lease-expired/dead 先读状态和原因，请用户在游戏内按 F9 或输入 /bridge resume 人工确认恢复（控制器发出的 resume 会被模组拒绝）。所有动作受模组安全暂停、租约和回执保护。调查手记用 terraria_notebook，鲸鱼日记用 terraria_diary，只读工具台用 terraria_toolbench（section 取数）。日记提醒只提醒、不拦动作。',
+          instructions: '泰拉瑞亚日常辅助（AgentBridge 模组）。先 terraria_status 确认 connected 且未暂停（顺便看 env 版本、notebook 计数、diary 提醒、eventSeq）；用 terraria_do 提交小步动作（可先 dryRun:true 预检）；用 sinceEventSeq 游标增量读取事件；遇到 paused/lease-expired/dead 先读状态和原因，请用户在游戏内按 F9 或输入 /bridge resume 人工确认恢复（控制器发出的 resume 会被模组拒绝）。所有动作受模组安全暂停、租约、风险分级、执行前二次校验和回执保护。调查手记用 terraria_notebook，鲸鱼日记用 terraria_diary，只读工具台用 terraria_toolbench（section 取数）。日记提醒只提醒、不拦动作。',
         } });
       case 'ping':
         return reply({ result: {} });
