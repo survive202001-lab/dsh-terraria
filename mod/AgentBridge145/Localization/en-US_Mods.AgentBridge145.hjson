@@ -1,6 +1,7 @@
 Keybinds: {
 	PauseAI.DisplayName: Pause A I
 	ToggleDevMode.DisplayName: Toggle Dev Mode
+	CycleMode.DisplayName: Cycle Mode (PLAY / CODING / LEARNING)
 }
 
 Configs: {

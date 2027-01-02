@@ -1,5 +1,5 @@
 displayName = Agent Bridge
 author = dafeiyu
-version = 0.7
+version = 0.8
 side = Both
 description = File-based control bridge so an agent can play Terraria.

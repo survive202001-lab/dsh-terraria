@@ -75,7 +75,7 @@ test('MCP stdio protocol, status, whitelist, task lifecycle and pause/resume', {
     assert.deepEqual(await mcp.request('ping', {}), {});
 
     const list = await mcp.request('tools/list', {});
-    assert.deepEqual(list.tools.map((t) => t.name), ['terraria_status', 'terraria_control', 'terraria_do', 'terraria_task', 'terraria_notebook', 'terraria_diary', 'terraria_toolbench']);
+    assert.deepEqual(list.tools.map((t) => t.name), ['terraria_status', 'terraria_control', 'terraria_do', 'terraria_task', 'terraria_notebook', 'terraria_diary', 'terraria_toolbench', 'terraria_lookup', 'terraria_diagnose']);
     for (const t of list.tools) { assert.ok(t.description.length > 20); assert.equal(t.inputSchema.type, 'object'); }
     assert.ok(!list.tools.find((t) => t.name === 'terraria_do').description.includes('?见下'));
 
@@ -335,6 +335,28 @@ test('mod WriteState emits one structured held object and keeps the legacy label
   assert.match(body, /\\"heldName\\":/);
   assert.match(body, /\\"env\\":/);
   assert.match(body, /\\"dayNum\\":/);
+});
+
+test('mod keybinds: mode cycle uses a registered keybind (not hardcoded Keys.V) so game key settings apply', () => {
+  const cs = fs.readFileSync(path.resolve(HERE, '..', 'mod', 'AgentBridge145', 'AgentBridge.cs'), 'utf8');
+  assert.ok(cs.includes('KeybindLoader.RegisterKeybind(this, "CycleMode"'));
+  assert.ok(cs.includes('KeyCycle.JustPressed'));
+  assert.ok(!cs.includes('Main.keyState.IsKeyDown(Keys.V)'));
+  assert.ok(cs.includes('KeyLabel(AgentBridgeMod.KeyCycle') || cs.includes('KeyLabel('));
+});
+
+test('mod diagnostics: Diag() writes diag.jsonl and is wired at startup/pause/fail/packet/exception', () => {
+  const cs = fs.readFileSync(path.resolve(HERE, '..', 'mod', 'AgentBridge145', 'AgentBridge.cs'), 'utf8');
+  assert.ok(cs.includes('void Diag(string level'));
+  assert.ok(cs.includes('"diag.jsonl"'));
+  assert.ok(cs.includes('diag.old.jsonl'));
+  assert.ok(cs.includes('Diag("warn", "pause"'));
+  assert.ok(cs.includes('"op-" + st'));
+  assert.ok(cs.includes('Diag("warn", "reject-packet"'));
+  assert.ok(cs.includes('Diag("error", "update-exception"'));
+  assert.ok(cs.includes('Diag("info", "startup"'));
+  assert.ok(cs.includes('Diag("warn", "poll-bad-json"'));
+  assert.ok(cs.includes('Diag("error", "audit-load"'));
 });
 
 test('preflightOps blocks structural errors and downgrades stale inventory to warnings', () => {

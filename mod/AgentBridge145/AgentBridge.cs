@@ -19,12 +19,23 @@ namespace AgentBridge145;
 
 public class AgentBridgeMod : Mod
 {
-	public static ModKeybind KeyPause, KeyMode;
+	public static ModKeybind KeyPause, KeyMode, KeyCycle;
+
+	// 显示当前分配到的键名（用户在「设置 → 键位 → AgentBridge145」改过就跟着变）
+	public static string KeyLabel(ModKeybind kb, string fallback)
+	{
+		try {
+			var keys = kb != null ? kb.GetAssignedKeys() : null;
+			if (keys != null && keys.Count > 0 && !string.IsNullOrEmpty(keys[0])) return keys[0];
+		} catch { }
+		return fallback;
+	}
 
 	public override void Load()
 	{
 		KeyPause = KeybindLoader.RegisterKeybind(this, "PauseAI", Keys.F9);
 		KeyMode = KeybindLoader.RegisterKeybind(this, "ToggleDevMode", Keys.F8);
+		KeyCycle = KeybindLoader.RegisterKeybind(this, "CycleMode", Keys.V);
 		try {
 			if (!Directory.Exists(Bridge.Dir)) Directory.CreateDirectory(Bridge.Dir);
 			Main.NewText("[bridge] AgentBridge loaded");
@@ -104,6 +115,19 @@ public partial class Bridge : ModSystem
 		} catch (Exception ex) { WarnWrite(name, ex.Message); }
 	}
 	static void Ap(string name, string text) { try { Directory.CreateDirectory(Dir); File.AppendAllText(P(name), text, U8); } catch (Exception ex) { WarnWrite(name, ex.Message); } }
+	// ---------- 诊断事件流（模块四：排错机制） ----------
+	// 每条一行 JSON：t/real/level/code/msg/data，供 terraria_diagnose 读；超过 2MB 轮转成 diag.old.jsonl。
+	// 只写关键点（启动/暂停/失败回执/异常/拒绝包/审计损坏），不做每 tick 日志，避免膨胀。
+	void Diag(string level, string code, string msg, string dataJson = null)
+	{
+		try {
+			string f = P("diag.jsonl");
+			try { var fi = new FileInfo(f); if (fi.Exists && fi.Length > 2 * 1024 * 1024) File.Move(f, P("diag.old.jsonl"), true); } catch { }
+			string line = "{\"t\":" + _t + ",\"real\":\"" + DateTime.Now.ToString("o") + "\",\"level\":\"" + level + "\",\"code\":\"" + code + "\",\"session\":\"" + _session + "\",\"mode\":\"" + ModeName + "\",\"msg\":" + J(msg ?? "")
+				+ (string.IsNullOrEmpty(dataJson) ? "" : ",\"data\":" + dataJson) + "}\n";
+			Ap("diag.jsonl", line);
+		} catch { }
+	}
 	static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
 	readonly Queue<Cmd> _q = new();
@@ -162,7 +186,6 @@ public partial class Bridge : ModSystem
 	int _mode;
 	bool _auditBroken;
 	int _walkDir, _walkUntil, _climbUntil;
-	static bool _vPrev;
 	int _learnCyc;
 	System.Text.StringBuilder _learnBuf = new System.Text.StringBuilder();
 	static readonly HashSet<string> DevOps = new() { "tp","god","smite","scoop","spawn","invasion","lootnear","chestitems","save","exit","hover","digdown","dig","probe","bridge","buffself","placewall","nav" };
@@ -190,6 +213,7 @@ public partial class Bridge : ModSystem
 		LoadAuditTail();
 		Audit("startup", "{}", "ok");
 		WriteHello(false);
+		Diag("info", "startup", "mod loaded; dir=" + Dir);
 	}
 
 	void WriteHello(bool inWorld)
@@ -239,6 +263,7 @@ public partial class Bridge : ModSystem
 		}
 		catch (Exception e) {
 			Log("ERR " + e.GetType().Name + ": " + e.Message);
+			Diag("error", "update-exception", e.GetType().Name + ": " + e.Message);
 			_status = "ERR " + e.GetType().Name + ": " + e.Message;
 			_cur = null;
 		}
@@ -283,12 +308,10 @@ public partial class Bridge : ModSystem
 			} catch { }
 		}
 		if (_t < _jumpUntil) p.controlJump = true;
-		bool vNow = Main.keyState.IsKeyDown(Keys.V);
-		if (vNow && !_vPrev && !Main.drawingPlayerChat && !Main.gameMenu) {
+		if (!Main.gameMenu && !Main.drawingPlayerChat && AgentBridgeMod.KeyCycle != null && AgentBridgeMod.KeyCycle.JustPressed) {
 			if (_uiConfirm > 0 && _t <= _uiConfirm) { _uiConfirm = 0; CycleMode(); }
-			else { _uiConfirm = _t + 180; Main.NewText("[bridge] 再按一次 V 切换模式（PLAY/CODING/LEARNING）", Color.Yellow); }
+			else { _uiConfirm = _t + 180; Main.NewText("[bridge] 再按一次 " + AgentBridgeMod.KeyLabel(AgentBridgeMod.KeyCycle, "V") + " 切换模式（PLAY/CODING/LEARNING）", Color.Yellow); }
 		}
-		_vPrev = vNow;
 		if (_t < _walkUntil && _walkDir != 0) { if (_walkDir < 0) p.controlLeft = true; else p.controlRight = true; }
 		if (_t < _climbUntil) p.controlUp = true;
 		if (_t < _holdUntil) {
@@ -299,6 +322,7 @@ public partial class Bridge : ModSystem
 				else if (key == "jump" || key == "up") { p.controlJump = true; p.controlUp = true; }
 				else if (key == "down") p.controlDown = true;
 				else if (key == "use") p.controlUseItem = true;
+				else if (key == "quickheal") p.controlQuickHeal = true;
 			}
 		}
 	}
@@ -411,6 +435,7 @@ public partial class Bridge : ModSystem
 		var bad = new Cmd { op = "packet", seq = seq, taskId = taskId };
 		Receipt2(bad, "rejected", why);
 		Audit("reject-packet", "{\"seq\":" + seq + ",\"reason\":" + J(why) + "}", "rejected");
+		Diag("warn", "reject-packet", why, "{\"seq\":" + seq + ",\"task_id\":" + J(taskId) + "}");
 		Log("reject packet (" + why + ")");
 	}
 
@@ -425,7 +450,7 @@ public partial class Bridge : ModSystem
 		_last = txt;
 		JsonDocument doc;
 		try { doc = JsonDocument.Parse(txt); }
-		catch { return; }
+		catch { Diag("warn", "poll-bad-json", "cmd.json 不是合法 JSON，已忽略"); return; }
 		using (doc) {
 			var root = doc.RootElement;
 			if (root.ValueKind != JsonValueKind.Object) return;
@@ -551,7 +576,9 @@ public partial class Bridge : ModSystem
 		if (cur != null) {
 			string st = "success";
 			if (why.StartsWith("limit") || why.Contains("timeout")) st = "timeout";
-			else if (why.StartsWith("unreachable") || why.StartsWith("cant ") || why.StartsWith("solid") || why.StartsWith("bad ") || why.StartsWith("oob")) st = "failed";
+			else if (why.StartsWith("unreachable") || why.StartsWith("cant ") || why.StartsWith("solid") || why.StartsWith("bad ") || why.StartsWith("oob")
+				|| why.StartsWith("not ") || why.StartsWith("out of ") || why.StartsWith("no ") || why.StartsWith("stuck")
+				|| why.StartsWith("empty hand") || why.StartsWith("lava below") || why.StartsWith("save world err")) st = "failed";
 			else if (why.StartsWith("rejected") || why.Contains("dev only")) st = "rejected";
 			var post = CaptureSnap();
 			if (st == "success" && cur.op == "tp") {
@@ -570,6 +597,7 @@ public partial class Bridge : ModSystem
 			string ev = BuildEvidence(cur, _pre, post);
 			Receipt2(cur, st, why, ev, opTicks, opMs);
 			if (st != "success") Emit("op", "{\"op\":" + J(cur.op) + ",\"status\":" + J(st) + ",\"reason\":" + J(why) + "}");
+			if (st != "success") Diag(st == "rejected" ? "info" : "warn", "op-" + st, cur.op + ": " + why, "{\"op\":" + J(cur.op) + ",\"seq\":" + cur.seq + ",\"task_id\":" + J(cur.taskId) + "}");
 			Log("done " + cur.op + " (" + why + ")");
 			Audit(cur.op, "{\"seq\":" + cur.seq + ",\"task_id\":" + J(cur.taskId) + "}", st);
 			if (_failStreak >= 3) Pause("fail-streak-3");
@@ -881,6 +909,7 @@ public partial class Bridge : ModSystem
 		StopAll(reason);
 		_status = "paused:" + reason; ClearTransient();
 		Audit("pause", "{\"reason\":\"" + reason + "\"}", "ok");
+		Diag("warn", "pause", "AI paused: " + reason, "{\"reason\":" + J(reason) + "}");
 		Emit("paused", "{\"reason\":" + J(reason) + "}");
 		if (!wasPaused) Main.NewText("[bridge] AI paused: " + reason, Color.OrangeRed);
 	}
@@ -889,7 +918,7 @@ public partial class Bridge : ModSystem
 	{
 		if (_modeConfirm > 0 && _t <= _modeConfirm) { _modeConfirm = 0; SetMode(!_dev); return; }
 		_modeConfirm = _t + 180;
-		Main.NewText("[bridge] press F8 again within 3s to switch to " + (_dev ? "PLAY" : "DEV"), Color.Yellow);
+		Main.NewText("[bridge] press " + AgentBridgeMod.KeyLabel(AgentBridgeMod.KeyMode, "F8") + " again within 3s to switch to " + (_dev ? "PLAY" : "DEV"), Color.Yellow);
 	}
 
 	void ClearTransient()
@@ -902,7 +931,7 @@ public partial class Bridge : ModSystem
 	void UseItemInput(string nm, int n)
 	{
 		var p = Main.LocalPlayer;
-		for (int i = 0; i < 50; i++) {
+		for (int i = 0; i < 10; i++) {
 			var it = p.inventory[i];
 			if (it == null || it.IsAir) continue;
 			if (!string.Equals(ItemName(it.type), nm, StringComparison.OrdinalIgnoreCase)) continue;
@@ -910,6 +939,13 @@ public partial class Bridge : ModSystem
 			_holdKeys = new[] { "use" };
 			_holdUntil = _t + 60;
 			Finish("using " + it.Name);
+			return;
+		}
+		for (int i = 10; i < 50; i++) {
+			var it = p.inventory[i];
+			if (it == null || it.IsAir) continue;
+			if (!string.Equals(ItemName(it.type), nm, StringComparison.OrdinalIgnoreCase)) continue;
+			Finish(nm + " is in backpack, not hotbar — move it to hotbar 1-0 first");
 			return;
 		}
 		Finish("not found " + nm);
@@ -970,8 +1006,8 @@ public partial class Bridge : ModSystem
 				prev = h;
 				_auditPrev = h;
 			}
-			if (bad > 0) { _auditBroken = true; Pause("audit-broken"); Main.NewText("[bridge] AUDIT BROKEN (" + bad + "/" + n + ") - paused", Color.Red); }
-		} catch { _auditBroken = true; Pause("audit-unreadable"); }
+			if (bad > 0) { Diag("error", "audit-load", "audit.log 校验失败 " + bad + "/" + n + " 行"); _auditBroken = true; Pause("audit-broken"); Main.NewText("[bridge] AUDIT BROKEN (" + bad + "/" + n + ") - paused", Color.Red); }
+		} catch { Diag("error", "audit-load", "audit.log 读取失败"); _auditBroken = true; Pause("audit-unreadable"); }
 	}
 
 	void PollAck()
@@ -1032,6 +1068,16 @@ public partial class Bridge : ModSystem
 			return false;
 		}
 		if (!_dev) {
+			var held = p.HeldItem;
+			if (held == null || held.IsAir || (held.pick <= 0 && held.axe <= 0 && held.hammer <= 0)) {
+				bool bagTool = false;
+				for (int i = 10; i < 50; i++) {
+					var it = p.inventory[i];
+					if (it != null && !it.IsAir && (it.pick > 0 || it.axe > 0 || it.hammer > 0)) { bagTool = true; break; }
+				}
+				Finish(bagTool ? "not holding a tool — a tool is in backpack, not hotbar; move it to hotbar 1-0 first" : "not a tool — select a pickaxe/axe/hammer first (hotbar 1-0)");
+				return true;
+			}
 			Main.mouseX = (int)(tx * 16 + 8 - Main.screenPosition.X);
 			Main.mouseY = (int)(ty * 16 + 8 - Main.screenPosition.Y);
 			p.controlUseItem = true;
@@ -1050,6 +1096,7 @@ public partial class Bridge : ModSystem
 	{
 		_proofKind = "tile"; _proofX = tx; _proofY = ty;
 		_proofHad = WorldGen.InWorld(tx, ty, 2) && Main.tile[tx, ty].HasTile;
+		if (!_proofHad) { Finish("no tile at target"); return; }
 		if (MineStep(tx, ty)) Finish("mined");
 	}
 
@@ -1117,9 +1164,16 @@ public partial class Bridge : ModSystem
 				return;
 			}
 			if (!_dev) {
-				int hl; int.TryParse(c.item, out hl);
-				if (p.HeldItem == null || !p.HeldItem.Name.Equals(c.item, StringComparison.OrdinalIgnoreCase)) {
-					for (int k = 0; k < 10; k++) if (p.inventory[k] != null && p.inventory[k].Name.Equals(c.item, StringComparison.OrdinalIgnoreCase)) { SelectSlot(p, k); break; }
+				if (p.HeldItem == null || p.HeldItem.type != id) {
+					int slot = -1;
+					for (int k = 0; k < 10; k++) if (p.inventory[k] != null && !p.inventory[k].IsAir && p.inventory[k].type == id) { slot = k; break; }
+					if (slot >= 0) SelectSlot(p, slot);
+					else {
+						bool inBag = false;
+						for (int k = 10; k < 50; k++) if (p.inventory[k] != null && !p.inventory[k].IsAir && p.inventory[k].type == id) { inBag = true; break; }
+						Finish(inBag ? c.item + " is in backpack, not hotbar — move it to hotbar 1-0 first" : "out of " + c.item);
+						return;
+					}
 				}
 				Main.mouseX = (int)(tx * 16 + 8 - Main.screenPosition.X);
 				Main.mouseY = (int)(ty * 16 + 8 - Main.screenPosition.Y);
@@ -1139,6 +1193,7 @@ public partial class Bridge : ModSystem
 		var p = Main.LocalPlayer;
 		Item it = p.HeldItem;
 		if (it == null || it.IsAir) { Finish("no weapon"); return; }
+		if (!_dev && it.damage <= 0 && it.shoot <= 0) { Finish("not a weapon — select a weapon in hotbar 1-0 first"); return; }
 		int rc = c.range > 0 ? c.range : 40;
 		if (!_dev) rc = Math.Min(rc, 40);
 		int rangePx = Math.Max(4, rc) * 16;
@@ -1223,42 +1278,29 @@ public partial class Bridge : ModSystem
 		var p = Main.LocalPlayer;
 		int id;
 		if (!ItemID.Search.TryGetId(c.item, out id) || id <= 0) { Finish("bad item"); return; }
-		for (int i = 0; i < 50; i++) {
+		for (int i = 0; i < 10; i++) {
 			var it = p.inventory[i];
 			if (it != null && !it.IsAir && it.type == id) {
-				if (i < 10) SelectSlot(p, i);
-				else { SwapToHotbar(p, i); }
-				Finish("selected " + c.item);
+				SelectSlot(p, i);
+				Finish("selected " + c.item + " (slot " + (i + 1) + ")");
+				return;
+			}
+		}
+		for (int i = 10; i < 50; i++) {
+			var it = p.inventory[i];
+			if (it != null && !it.IsAir && it.type == id) {
+				Finish(c.item + " is in backpack, not hotbar — move it to hotbar 1-0 first");
 				return;
 			}
 		}
 		Finish("not found " + c.item);
 	}
 
-	static void SwapToHotbar(Player p, int slot)
-	{
-		for (int i = 0; i < 10; i++) {
-			if (p.inventory[i] == null || p.inventory[i].IsAir) {
-				p.inventory[i] = p.inventory[slot].Clone();
-				p.inventory[slot].SetDefaults(0);
-				return;
-			}
-		}
-		int cur = p.selectedItem;
-		if (cur < 0 || cur > 9) cur = 0;
-		var tmp = p.inventory[cur];
-		p.inventory[cur] = p.inventory[slot].Clone();
-		p.inventory[slot] = tmp;
-	}
-
 	static void SelectSlot(Player p, int slot)
 	{
-		int cur = p.selectedItem;
-		if (cur < 0 || cur > 9) cur = 0;
-		if (cur == slot) return;
-		var tmp = p.inventory[cur];
-		p.inventory[cur] = p.inventory[slot];
-		p.inventory[slot] = tmp;
+		if (slot < 0 || slot > 9) return;
+		// 泰拉瑞亚 1.4.5 起 selectedItem 只读：走游戏自己的热键栏选择状态（本地玩家下个 update 生效）
+		p.selectedItemState.Select(slot);
 	}
 
 	void DoBuff(Cmd c)
@@ -1300,14 +1342,8 @@ public partial class Bridge : ModSystem
 
 	static bool StationNear(Player p, int tileType)
 	{
-		int cx = (int)(p.Center.X / 16f), cy = (int)(p.Center.Y / 16f);
-		for (int x = cx - 6; x <= cx + 6; x++)
-			for (int y = cy - 5; y <= cy + 4; y++) {
-				if (x < 0 || y < 0 || x >= Main.maxTilesX || y >= Main.maxTilesY) continue;
-				var t = Main.tile[x, y];
-				if (t.HasTile && t.TileType == tileType) return true;
-			}
-		return false;
+		// 用游戏自己维护的「玩家附近合成站」表（工作台/熔炉/铁砧…的判定与 UI 一致）
+		return tileType > 0 && p.adjTile != null && tileType < p.adjTile.Length && p.adjTile[tileType];
 	}
 
 	static bool CanCraft(Player p, Recipe r)
@@ -1616,7 +1652,12 @@ public partial class Bridge : ModSystem
 			var it = p.inventory[i];
 			if (it == null || it.IsAir) continue;
 			if (it.healLife <= 0) continue;
-			if (!_dev) { SelectSlot(p, i); _holdKeys = new[] { "use" }; _holdUntil = _t + 60; return true; }
+			if (!_dev) {
+				// 交给游戏原生快捷治疗（H 键 / QuickHeal）：游戏自己挑血瓶、算药水 CD
+				_holdKeys = new[] { "quickheal" };
+				_holdUntil = _t + 4;
+				return true;
+			}
 			p.statLife = Math.Min(p.statLifeMax2, p.statLife + it.healLife);
 			p.ConsumeItem(it.type);
 			return true;
@@ -1629,11 +1670,16 @@ public partial class Bridge : ModSystem
 		var p = Main.LocalPlayer;
 		int thr = c.count > 0 ? c.count : 60;
 		if (p.statLife * 100 >= p.statLifeMax2 * thr) { Finish("hp ok"); return; }
+		if (!_dev) {
+			_holdKeys = new[] { "quickheal" };
+			_holdUntil = _t + 4;
+			Finish("quickheal");
+			return;
+		}
 		for (int i = 0; i < 50; i++) {
 			var it = p.inventory[i];
 			if (it == null || it.IsAir) continue;
 			if (it.healLife <= 0) continue;
-			if (!_dev) { UseItemInput(ItemName(it.type), 1); return; }
 			p.statLife = Math.Min(p.statLifeMax2, p.statLife + it.healLife);
 			p.ConsumeItem(it.type);
 			Finish("healed " + ItemName(it.type));
@@ -1950,7 +1996,12 @@ public partial class Bridge : ModSystem
 			var e = _events[i];
 			sb.Append("{\"seq\":").Append(e.seq).Append(",\"tick\":").Append(e.tick)
 				.Append(",\"type\":").Append(J(e.type));
-			if (!string.IsNullOrEmpty(e.data)) sb.Append(',').Append(e.data);
+			if (!string.IsNullOrEmpty(e.data)) {
+				string d = e.data;
+				if (d.Length > 1 && d[0] == '{' && d[d.Length - 1] == '}') d = d.Substring(1, d.Length - 2);
+				if (d.Length > 0) sb.Append(',').Append(d);
+			}
+			// data 是 "{...}" 片段：剥掉外层花括号后平铺进事件对象（与控制器期望的 {seq,tick,type,...} 一致）
 			sb.Append('}');
 		}
 		sb.Append(']');
